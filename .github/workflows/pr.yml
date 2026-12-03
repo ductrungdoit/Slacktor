@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   check:
-    name: Build & Lint
+    name: Check, Lint, Test & Build
     runs-on: ubuntu-latest
 
     steps:
@@ -29,8 +29,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run type check
+        run: npm run check
+
       - name: Run lint
         run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Run unit tests
+        run: npm run test:coverage
 
       - name: Run build
         run: npm run build

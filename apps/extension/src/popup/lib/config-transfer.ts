@@ -1,5 +1,12 @@
-import type { ProviderSettings } from "../../shared/settings"
+import { toLanguage } from "../../shared/languages"
+import { type ProviderSettings, validateProviderBaseUrl } from "../../shared/settings"
 import { APP_VERSION, CONFIG_SCHEMA_RESET_VERSION, isVersionAtLeast } from "../../shared/version"
+
+const MAX_IMPORT_JSON_CHARS = 65_536
+const MAX_BASE_URL_CHARS = 2048
+const MAX_MODEL_CHARS = 256
+const MAX_API_KEY_CHARS = 512
+const MAX_CUSTOM_PROMPT_CHARS = 2000
 
 export type QuickTranslatorLanguages = {
   targetLanguage: string
@@ -11,19 +18,32 @@ export type ExportedConfig = {
   quickTranslator: QuickTranslatorLanguages
 }
 
+export type BuildConfigExportOptions = {
+  includeApiKey?: boolean
+}
+
 export function buildConfigExport(
   providerSettings: ProviderSettings,
   quickTranslator: QuickTranslatorLanguages,
+  options: BuildConfigExportOptions = {},
 ): string {
+  const includeApiKey = options.includeApiKey ?? true
+  const exportedProviderSettings: ProviderSettings = includeApiKey
+    ? providerSettings
+    : { ...providerSettings, apiKey: "" }
   const config: ExportedConfig = {
     version: APP_VERSION,
-    providerSettings,
+    providerSettings: exportedProviderSettings,
     quickTranslator,
   }
   return JSON.stringify(config, null, 2)
 }
 
 export function parseImportedConfig(text: string): ExportedConfig {
+  if (text.length > MAX_IMPORT_JSON_CHARS) {
+    throw new Error("Configuration file is too large.")
+  }
+
   let value: unknown
   try {
     value = JSON.parse(text)
@@ -38,17 +58,60 @@ export function parseImportedConfig(text: string): ExportedConfig {
   ) {
     throw new Error("This is not a valid Slacktor configuration file.")
   }
+  const rawSettings = value.providerSettings
+  const rawBaseUrl = rawSettings.baseUrl.trim()
+  if (rawBaseUrl.length > MAX_BASE_URL_CHARS) {
+    throw new Error("AI endpoint URL in configuration is too long.")
+  }
+  let baseUrl = rawBaseUrl
+  if (rawBaseUrl) {
+    const validation = validateProviderBaseUrl(rawBaseUrl)
+    if (!validation.ok) {
+      throw new Error(validation.error)
+    }
+    baseUrl = validation.normalizedBaseUrl
+  }
+  const apiKey = rawSettings.apiKey.trim()
+  if (apiKey.length > MAX_API_KEY_CHARS) {
+    throw new Error("API key in configuration is too long.")
+  }
+  const model = rawSettings.model.trim()
+  if (model.length > MAX_MODEL_CHARS) {
+    throw new Error("Model name in configuration is too long.")
+  }
+  const providerTargetLanguage = toLanguage(rawSettings.targetLanguage)
+  if (!providerTargetLanguage) {
+    throw new Error("Target language in the configuration file is not supported.")
+  }
+  const customPrompt = rawSettings.customPrompt.trim()
+  if (customPrompt.length > MAX_CUSTOM_PROMPT_CHARS) {
+    throw new Error("Custom translation instructions cannot exceed 2,000 characters.")
+  }
   // Files exported by older versions also carry backTranslationLanguage. It is
   // ignored: the back translation now follows the Settings language.
-  const targetLanguage = value.quickTranslator.targetLanguage
-  if (typeof targetLanguage !== "string" || !targetLanguage.trim()) {
+  const quickTargetLanguage =
+    typeof value.quickTranslator.targetLanguage === "string"
+      ? toLanguage(value.quickTranslator.targetLanguage)
+      : undefined
+  if (!quickTargetLanguage) {
     throw new Error("Quick Translator language is invalid.")
   }
+  const hasConnection = Boolean(baseUrl && apiKey && model)
   return {
-    version: typeof value.version === "string" ? value.version : APP_VERSION,
-    providerSettings: value.providerSettings,
+    version: typeof value.version === "string" ? value.version.trim() || APP_VERSION : APP_VERSION,
+    providerSettings: {
+      extensionEnabled: hasConnection ? rawSettings.extensionEnabled : false,
+      baseUrl,
+      apiKey,
+      model,
+      targetLanguage: providerTargetLanguage,
+      customPrompt,
+      autoTranslate: rawSettings.autoTranslate,
+      showTranslations: rawSettings.showTranslations,
+      privacyConsent: false,
+    },
     quickTranslator: {
-      targetLanguage: targetLanguage.trim(),
+      targetLanguage: quickTargetLanguage,
     },
   }
 }
@@ -71,7 +134,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
     typeof value.customPrompt === "string" &&
     typeof value.autoTranslate === "boolean" &&
     typeof value.showTranslations === "boolean" &&
-    typeof value.privacyConsent === "boolean"
+    (value.privacyConsent === undefined || typeof value.privacyConsent === "boolean")
   )
 }
 

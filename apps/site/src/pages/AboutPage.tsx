@@ -26,9 +26,9 @@ export function AboutPage() {
             never translated automatically.
           </p>
           <p>
-            The popup also has a Quick Translator for your own replies. It translates your draft
-            into one language and back into another, so you can check the meaning before you move
-            the result into the Slack message box.
+            For your own replies, Slacktor adds a Translate button to the Slack message box and a
+            Quick Translator in the popup. Each translates your text into a chosen language and back
+            into your Settings language so you can check the meaning before copying or applying it.
           </p>
 
           <h2>How translation works</h2>

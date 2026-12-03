@@ -4,6 +4,7 @@ import { QUICK_UI_KEY } from "../shared/quick-history"
 import { getProviderSettings } from "../shared/settings"
 import type { RawSlackMessage, ThreadContextPlan } from "../shared/types"
 import { buildThreadContextPlan } from "./context-store"
+import { LocalGuardError } from "./errors"
 import { writeLog } from "./log-store"
 import { appendQuickHistory } from "./quick-history-store"
 import { quickTranslate } from "./quick-translation-service"
@@ -22,12 +23,12 @@ export async function composerTranslate(
   signal: AbortSignal,
 ): Promise<ComposerTranslateResult> {
   const settings = await getProviderSettings()
-  if (!settings.extensionEnabled) throw new Error("Slacktor is disabled.")
+  if (!settings.extensionEnabled) throw new LocalGuardError("Slacktor is disabled.")
   if (!settings.privacyConsent) {
-    throw new Error("Accept the privacy notice in the Slacktor popup first.")
+    throw new LocalGuardError("Accept the privacy notice in the Slacktor popup first.")
   }
   const text = request.text.trim()
-  if (!text) throw new Error("Write a message first.")
+  if (!text) throw new LocalGuardError("Write a message first.")
 
   const targetLanguage = await getQuickTargetLanguage()
   const context = request.thread

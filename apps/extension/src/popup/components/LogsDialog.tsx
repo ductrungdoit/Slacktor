@@ -24,7 +24,7 @@ export function LogsDialog({ open, onOpenChange, logsState }: LogsDialogProps) {
   const { logs, refresh, clear } = logsState
 
   useEffect(() => {
-    if (open) void refresh()
+    if (open) void refresh().catch(() => undefined)
   }, [open, refresh])
 
   return (

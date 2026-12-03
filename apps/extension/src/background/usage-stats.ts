@@ -19,11 +19,13 @@ export async function getDailyUsageStats(): Promise<DailyUsageStats> {
 }
 
 async function increment(field: "translatedMessages" | "llmRequests", amount = 1): Promise<void> {
-  updateQueue = updateQueue.then(async () => {
+  if (amount <= 0) return
+  const next = updateQueue.then(async () => {
     const stats = await getDailyUsageStats()
     stats[field] += amount
     await chrome.storage.local.set({ [USAGE_STATS_KEY]: stats })
   })
+  updateQueue = next.catch(() => undefined)
   await updateQueue
 }
 

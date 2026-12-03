@@ -5,6 +5,19 @@ import type {
   PublicSettings,
 } from "../shared/messages"
 import { SLACKTOR_COLORS } from "../shared/theme"
+import { normalizeSlackMessageId } from "../shared/types"
+import {
+  type ComposerDraft,
+  type ComposerPreservedToken,
+  extractComposerDomText,
+  extractComposerDraft,
+  extractPlainTextFromHtml,
+  extractUrlsFromMarkdown,
+  getTranslateShortcutLabel,
+  hasMarkdownFormatting,
+  isTranslateDraftShortcut,
+  markdownToComposerHtml,
+} from "./composer-format"
 import { lucideIcon } from "./lucide-icons"
 import { THREAD_PANEL_SELECTOR } from "./message-observer"
 import { extractMessage, findMessageNodes, MESSAGE_EDITOR_SELECTOR } from "./slack-adapter"
@@ -17,8 +30,13 @@ const COMPOSER_SELECTOR = [
   "div[role='textbox'][contenteditable='true'][data-slate-editor='true']",
 ].join(", ")
 const COMPOSER_CONTAINER_SELECTOR = "[data-qa='message_input']"
+const DEDICATED_THREAD_PANEL_SELECTOR = [
+  "[data-qa='thread_view']",
+  "[data-qa='threads_flexpane']",
+  "[data-qa='thread_flexpane']",
+  ".p-threads_flexpane",
+].join(", ")
 const SETTINGS_REFRESH_MS = 3000
-const TICK_MS = 500
 const BUTTON_SIZE = 28
 const PANEL_GAP = 6
 
@@ -47,6 +65,9 @@ const STYLES = `
   svg { width: 14px; height: 14px; display: block; }
   .spin { animation: spin 0.75s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .spin { animation: none; }
+  }
   .trigger {
     position: fixed; z-index: 2147483000; width: ${BUTTON_SIZE}px; height: ${BUTTON_SIZE}px;
     border: 1px solid ${SLACKTOR_COLORS.border}; background: ${SLACKTOR_COLORS.muted};
@@ -61,6 +82,7 @@ const STYLES = `
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 13px; line-height: 1.45; overflow: hidden;
   }
+  .panel:focus { outline: none; }
   .head { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px 6px 12px; border-bottom: 1px solid ${SLACKTOR_COLORS.border}; }
   .brand { font-size: 11px; font-weight: 700; color: ${SLACKTOR_COLORS.primary}; letter-spacing: 0.02em; }
   .actions { display: inline-flex; gap: 2px; }
@@ -69,6 +91,16 @@ const STYLES = `
   .section-head { display: flex; align-items: center; justify-content: space-between; min-height: 24px; }
   .label { font-size: 11px; font-weight: 600; color: ${SLACKTOR_COLORS.mutedForeground}; }
   .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .text p { margin: 0 0 4px; }
+  .text p:last-child { margin-bottom: 0; }
+  .text ul, .text ol { margin: 4px 0; padding-left: 18px; }
+  .text li { margin: 1px 0; }
+  .text blockquote { margin: 4px 0; padding-left: 8px; border-left: 2px solid ${SLACKTOR_COLORS.border}; color: ${SLACKTOR_COLORS.mutedForeground}; }
+  .text code { padding: 1px 4px; border-radius: 4px; background: rgba(128,128,128,0.14); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+  .text pre { margin: 4px 0; padding: 6px 8px; border-radius: 6px; background: rgba(128,128,128,0.14); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+  .text a { color: ${SLACKTOR_COLORS.primary}; text-decoration: underline; }
+  .text ts-mention, .text [data-stringify-type='mention'], .text [data-stringify-type='channel'] { color: ${SLACKTOR_COLORS.primary}; font-weight: 500; }
+  .text img { width: 16px; height: 16px; vertical-align: -3px; object-fit: contain; }
   .divider { border-top: 1px solid ${SLACKTOR_COLORS.border}; }
   .status { display: flex; align-items: center; gap: 8px; color: ${SLACKTOR_COLORS.mutedForeground}; padding: 6px 0; }
   .error { color: ${SLACKTOR_COLORS.destructive}; padding: 2px 0; }
@@ -78,7 +110,7 @@ const STYLES = `
   .saved.warn { color: ${SLACKTOR_COLORS.warning}; }
   .tip {
     position: fixed; z-index: 2147483001; display: none; pointer-events: none;
-    max-width: 220px; padding: 4px 8px; border-radius: 6px; white-space: nowrap;
+    max-width: 260px; padding: 4px 8px; border-radius: 6px; white-space: nowrap;
     background: ${SLACKTOR_COLORS.foreground}; color: ${SLACKTOR_COLORS.muted};
     font: 500 11px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     box-shadow: 0 2px 8px rgba(0,0,0,0.25);
@@ -88,9 +120,15 @@ const STYLES = `
 type TranslationResult = Extract<ComposerTranslateResponse, { ok: true }>
 
 type ViewState = {
-  /** Draft text the current result (or request) was made for. */
+  /** Draft text the current request was made for. */
   source: string
+  hasFormatting: boolean
+  preservedTokens: ComposerPreservedToken[]
   result?: TranslationResult
+  /** Draft metadata corresponding to `result` (may differ from `source` while refreshing). */
+  resultSource?: string
+  resultHasFormatting?: boolean
+  resultPreservedTokens?: ComposerPreservedToken[]
   loading: boolean
   error?: { message: string; retryable: boolean }
   applyError?: string
@@ -110,7 +148,81 @@ let shadow: ShadowRoot | undefined
 let triggerEl: HTMLButtonElement | undefined
 let panelEl: HTMLElement | undefined
 let tipEl: HTMLElement | undefined
+let activeTipTarget: HTMLElement | undefined
+let composerMutationObserver: MutationObserver | undefined
+let containerRemovalObserver: MutationObserver | undefined
+let composerResizeObserver: ResizeObserver | undefined
+let isTerminated = false
 let renderQueued = false
+
+function isRuntimeAvailable(): boolean {
+  try {
+    return Boolean(typeof chrome !== "undefined" && chrome.runtime?.id)
+  } catch {
+    return false
+  }
+}
+
+function detachComposerObservers(): void {
+  composerMutationObserver?.disconnect()
+  composerMutationObserver = undefined
+  containerRemovalObserver?.disconnect()
+  containerRemovalObserver = undefined
+  composerResizeObserver?.disconnect()
+  composerResizeObserver = undefined
+}
+
+function attachComposerObservers(composer: HTMLElement): void {
+  detachComposerObservers()
+  composerMutationObserver = new MutationObserver(() => {
+    syncComposerState()
+  })
+  composerMutationObserver.observe(composer, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  })
+
+  const anchorContainer = composer.closest<HTMLElement>(COMPOSER_CONTAINER_SELECTOR) ?? composer
+  if (anchorContainer.parentElement) {
+    containerRemovalObserver = new MutationObserver(() => {
+      syncComposerState()
+    })
+    containerRemovalObserver.observe(anchorContainer.parentElement, { childList: true })
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    composerResizeObserver = new ResizeObserver(() => {
+      syncComposerState()
+    })
+    composerResizeObserver.observe(anchorContainer)
+  }
+}
+
+function shutdownComposerTranslator(): void {
+  if (isTerminated) return
+  isTerminated = true
+  document.removeEventListener("focusin", handleFocusIn, true)
+  document.removeEventListener("input", handleInput, true)
+  document.removeEventListener("keydown", handleKeyDown, true)
+  window.removeEventListener("resize", scheduleRender)
+  window.removeEventListener("scroll", scheduleRender, true)
+  window.removeEventListener("pagehide", shutdownComposerTranslator)
+  detachComposerObservers()
+  if (copiedTimer !== undefined) {
+    window.clearTimeout(copiedTimer)
+    copiedTimer = undefined
+  }
+  closePanel()
+  host?.remove()
+  host = undefined
+  shadow = undefined
+  triggerEl = undefined
+  panelEl = undefined
+  tipEl = undefined
+  activeTipTarget = undefined
+  activeComposer = undefined
+}
 
 export function startComposerTranslator(): void {
   document.addEventListener("focusin", handleFocusIn, true)
@@ -118,19 +230,29 @@ export function startComposerTranslator(): void {
   document.addEventListener("keydown", handleKeyDown, true)
   window.addEventListener("resize", scheduleRender)
   window.addEventListener("scroll", scheduleRender, { capture: true, passive: true })
-  window.setInterval(tick, TICK_MS)
+  window.addEventListener("pagehide", shutdownComposerTranslator, { once: true })
 
   chrome.runtime.onMessage.addListener((request: ContentRequest) => {
-    if (request.type === "public-settings-changed") void refreshSettings(true)
+    if (request.type === "public-settings-changed" || request.type === "retranslate-visible") {
+      void refreshSettings(true)
+    }
     if (request.type === "set-extension-enabled") {
       if (settings) settings = { ...settings, extensionEnabled: request.enabled }
-      if (!request.enabled) closePanel()
-      scheduleRender()
+      if (request.enabled) {
+        void refreshSettings(true)
+      } else {
+        closePanel()
+        scheduleRender()
+      }
     }
   })
 }
 
 function handleFocusIn(event: FocusEvent): void {
+  if (isTerminated || !isRuntimeAvailable()) {
+    shutdownComposerTranslator()
+    return
+  }
   const target = event.target
   if (!(target instanceof HTMLElement) || isOwnElement(target)) return
   const composer = findComposer(target)
@@ -138,42 +260,154 @@ function handleFocusIn(event: FocusEvent): void {
   if (composer !== activeComposer) {
     closePanel()
     activeComposer = composer
+    attachComposerObservers(composer)
   }
   void refreshSettings(false)
   scheduleRender()
 }
 
 function handleInput(event: Event): void {
+  if (!isUsable()) return
   if (activeComposer && event.target instanceof Node && activeComposer.contains(event.target)) {
-    scheduleRender()
+    syncComposerState()
   }
 }
 
-function handleKeyDown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && view) closePanel()
+function isFocusInsidePanel(): boolean {
+  if (!panelEl || !host || !shadow) return false
+  if (document.activeElement !== host) return false
+  const inner = shadow.activeElement
+  return Boolean(inner && (inner === panelEl || panelEl.contains(inner)))
 }
 
-function tick(): void {
+function handleKeyDown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    if (activeTipTarget || (tipEl && tipEl.style.display === "block")) {
+      hideTip()
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    if (view) {
+      event.preventDefault()
+      event.stopPropagation()
+      closePanel()
+      return
+    }
+  }
+  if (event.key === "Tab" && panelEl && isFocusInsidePanel()) {
+    const focusables = Array.from(
+      panelEl.querySelectorAll<HTMLElement>(
+        "button:not(:disabled), a[href], [tabindex]:not([tabindex='-1'])",
+      ),
+    )
+    if (focusables.length === 0) {
+      event.preventDefault()
+      return
+    }
+    const activeInner = shadow?.activeElement
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    if (activeInner === panelEl) {
+      event.preventDefault()
+      ;(event.shiftKey ? last : first).focus()
+      return
+    }
+    if (!event.shiftKey && activeInner === last) {
+      event.preventDefault()
+      first.focus()
+      return
+    }
+    if (event.shiftKey && activeInner === first) {
+      event.preventDefault()
+      last.focus()
+      return
+    }
+    return
+  }
+  if (!isTranslateDraftShortcut(event)) return
+
+  const target = event.target instanceof HTMLElement ? event.target : undefined
+  const activeFocusedInOwn = Boolean(
+    activeComposer?.isConnected &&
+    (document.activeElement === activeComposer ||
+      activeComposer.contains(document.activeElement) ||
+      document.activeElement === host ||
+      host?.contains(document.activeElement)),
+  )
+  const composer =
+    target && !isOwnElement(target)
+      ? findComposer(target)
+      : activeFocusedInOwn
+        ? activeComposer
+        : undefined
+  if (!composer) return
+  if (settings && !isUsable()) return
+  if (!readComposerText(composer)) return
+
+  event.preventDefault()
+  event.stopPropagation()
+  if (composer !== activeComposer) {
+    activeComposer = composer
+    attachComposerObservers(composer)
+  }
+  void triggerTranslateShortcut(composer)
+}
+
+async function triggerTranslateShortcut(composer: HTMLElement): Promise<void> {
+  if (!settings) {
+    await refreshSettings(true)
+  }
+  if (!isUsable() || !composer.isConnected || activeComposer !== composer) return
+  if (!readComposerText(composer)) return
+  await translateDraft()
+}
+
+function syncComposerState(): void {
+  if (isTerminated || !isRuntimeAvailable()) {
+    shutdownComposerTranslator()
+    return
+  }
   if (!activeComposer) return
   if (!activeComposer.isConnected) {
+    detachComposerObservers()
     closePanel()
     activeComposer = undefined
     scheduleRender()
     return
   }
+  if (!isUsable()) {
+    if (view) closePanel()
+    return
+  }
   // An emptied composer means the draft was sent or cleared. The result (or
   // pending request) no longer applies to anything.
-  if (!applying && view?.source && !readComposerText(activeComposer)) closePanel()
+  if (!applying && view?.source && !readComposerText(activeComposer)) {
+    closePanel()
+    return
+  }
   scheduleRender()
 }
 
 async function refreshSettings(force: boolean): Promise<void> {
+  if (isTerminated || !isRuntimeAvailable()) {
+    shutdownComposerTranslator()
+    return
+  }
   if (!force && Date.now() - settingsFetchedAt < SETTINGS_REFRESH_MS) return
   settingsFetchedAt = Date.now()
   try {
     settings = (await chrome.runtime.sendMessage({ type: "get-public-settings" })) as
       PublicSettings | undefined
-  } catch {
+  } catch (error) {
+    if (
+      !isRuntimeAvailable() ||
+      (error instanceof Error && error.message.includes("context invalidated"))
+    ) {
+      shutdownComposerTranslator()
+      return
+    }
     settings = undefined
   }
   if (!isUsable()) closePanel()
@@ -184,11 +418,28 @@ function isUsable(): boolean {
   return Boolean(settings?.extensionEnabled && settings.privacyConsent && settings.configured)
 }
 
+function isIgnoredComposerElement(element: HTMLElement): boolean {
+  return (
+    element.classList.contains("ql-clipboard") ||
+    Boolean(element.closest(".ql-clipboard")) ||
+    element.getAttribute("aria-hidden") === "true" ||
+    Boolean(element.closest("[aria-hidden='true']")) ||
+    element.getAttribute("contenteditable") === "false"
+  )
+}
+
 function findComposer(target: HTMLElement): HTMLElement | undefined {
+  if (isIgnoredComposerElement(target)) return undefined
   const composer = target.matches(COMPOSER_SELECTOR)
     ? target
     : target.closest<HTMLElement>(COMPOSER_SELECTOR)
-  if (!composer || composer.closest(MESSAGE_EDITOR_SELECTOR)) return undefined
+  if (
+    !composer ||
+    isIgnoredComposerElement(composer) ||
+    composer.closest(MESSAGE_EDITOR_SELECTOR)
+  ) {
+    return undefined
+  }
   return composer
 }
 
@@ -197,16 +448,24 @@ function isOwnElement(element: HTMLElement): boolean {
 }
 
 function readComposerText(composer: HTMLElement): string {
-  return (composer.innerText ?? composer.textContent ?? "").replace(/\u200b/g, "").trim()
+  return extractComposerDomText(composer, "text")
 }
 
 function scheduleRender(): void {
-  if (renderQueued) return
+  if (isTerminated || renderQueued) return
   renderQueued = true
   requestAnimationFrame(() => {
     renderQueued = false
-    render()
+    if (!isTerminated) render()
   })
+}
+
+function restoreTipTargetTitle(): void {
+  if (!activeTipTarget) return
+  if (!activeTipTarget.hasAttribute("title") && activeTipTarget.dataset.tip) {
+    activeTipTarget.title = activeTipTarget.dataset.tip
+  }
+  activeTipTarget = undefined
 }
 
 function handleTipEnter(event: Event): void {
@@ -218,6 +477,13 @@ function handleTipEnter(event: Event): void {
     hideTip()
     return
   }
+  if (activeTipTarget && activeTipTarget !== target) {
+    restoreTipTargetTitle()
+  }
+  if (target.hasAttribute("title")) {
+    target.removeAttribute("title")
+  }
+  activeTipTarget = target
   tipEl.textContent = text
   tipEl.style.display = "block"
   const anchor = target.getBoundingClientRect()
@@ -238,6 +504,7 @@ function hideTip(event?: Event): void {
     const from = event.target instanceof Element ? event.target.closest("[data-tip]") : null
     if (from && from.contains(event.relatedTarget)) return
   }
+  restoreTipTargetTitle()
   if (tipEl) tipEl.style.display = "none"
 }
 
@@ -265,12 +532,40 @@ function ensureHost(): ShadowRoot {
   return shadow
 }
 
+function setStyleIfChanged(
+  el: HTMLElement,
+  prop: "top" | "left" | "width" | "bottom" | "maxHeight",
+  value: string,
+): void {
+  if (el.style[prop] !== value) {
+    el.style[prop] = value
+  }
+}
+
 function render(): void {
+  if (!isUsable() || !activeComposer || !activeComposer.isConnected) {
+    if (activeComposer && !activeComposer.isConnected) {
+      detachComposerObservers()
+      activeComposer = undefined
+    }
+    if (host) {
+      hideTip()
+      triggerEl?.remove()
+      panelEl?.remove()
+      triggerEl = undefined
+      panelEl = undefined
+    }
+    return
+  }
   const composer = activeComposer
-  const rect = composer ? getAnchorRect(composer) : undefined
-  const hasText = composer ? Boolean(readComposerText(composer)) : false
-  const visible = Boolean(composer && rect && isUsable() && (hasText || view))
-  if (!visible || !composer || !rect) {
+  const rect = getAnchorRect(composer)
+  const hasText = rect ? Boolean(readComposerText(composer)) : false
+  if (!applying && view?.source && !hasText) {
+    closePanel()
+    return
+  }
+  const visible = Boolean(rect && (hasText || view))
+  if (!visible || !rect) {
     if (host) {
       hideTip()
       triggerEl?.remove()
@@ -285,20 +580,36 @@ function render(): void {
   const triggerTop = Math.max(4, rect.top - BUTTON_SIZE - 4)
   const triggerLeft = Math.max(4, rect.right - BUTTON_SIZE - 4)
 
+  const shortcutLabel = getTranslateShortcutLabel()
+  const triggerTip = `Translate draft (${shortcutLabel})`
   if (!triggerEl) {
     triggerEl = document.createElement("button")
     triggerEl.type = "button"
     triggerEl.className = "trigger"
     triggerEl.innerHTML = ICONS.SlacktorLogo
-    triggerEl.dataset.tip = "Translate draft"
-    triggerEl.setAttribute("aria-label", "Translate the Slack draft with Slacktor")
+    triggerEl.title = triggerTip
+    triggerEl.dataset.tip = triggerTip
+    triggerEl.setAttribute(
+      "aria-label",
+      `Translate the Slack draft with Slacktor (${shortcutLabel})`,
+    )
+    triggerEl.setAttribute("aria-keyshortcuts", "Control+Q")
     triggerEl.addEventListener("mousedown", (event) => event.preventDefault())
     triggerEl.addEventListener("click", () => void translateDraft())
     root.append(triggerEl)
+  } else if (triggerEl.dataset.tip !== triggerTip) {
+    triggerEl.dataset.tip = triggerTip
+    if (activeTipTarget !== triggerEl) {
+      triggerEl.title = triggerTip
+    }
+    triggerEl.setAttribute(
+      "aria-label",
+      `Translate the Slack draft with Slacktor (${shortcutLabel})`,
+    )
   }
-  triggerEl.style.top = `${triggerTop}px`
-  triggerEl.style.left = `${triggerLeft}px`
-  triggerEl.disabled = Boolean(view?.loading)
+  setStyleIfChanged(triggerEl, "top", `${triggerTop}px`)
+  setStyleIfChanged(triggerEl, "left", `${triggerLeft}px`)
+  triggerEl.disabled = Boolean(view?.loading || applying)
 
   if (!view) {
     panelEl?.remove()
@@ -308,18 +619,23 @@ function render(): void {
 
   const width = Math.min(440, Math.max(280, rect.width))
   const edge = triggerTop - PANEL_GAP
+  const isNewPanel = !panelEl
   if (!panelEl) {
     panelEl = document.createElement("section")
     panelEl.className = "panel"
+    panelEl.tabIndex = -1
     panelEl.setAttribute("role", "dialog")
     panelEl.setAttribute("aria-label", "Slacktor translation")
     root.append(panelEl)
   }
-  panelEl.style.width = `${width}px`
-  panelEl.style.left = `${Math.max(4, rect.right - width)}px`
-  panelEl.style.bottom = `${Math.max(0, window.innerHeight - edge)}px`
-  panelEl.style.maxHeight = `${Math.max(120, edge - 8)}px`
+  setStyleIfChanged(panelEl, "width", `${width}px`)
+  setStyleIfChanged(panelEl, "left", `${Math.max(4, rect.right - width)}px`)
+  setStyleIfChanged(panelEl, "bottom", `${Math.max(0, window.innerHeight - edge)}px`)
+  setStyleIfChanged(panelEl, "maxHeight", `${Math.max(120, edge - 8)}px`)
   renderPanel(panelEl, composer)
+  if (isNewPanel) {
+    panelEl.focus({ preventScroll: true })
+  }
 }
 
 function getAnchorRect(composer: HTMLElement): DOMRect | undefined {
@@ -331,15 +647,26 @@ function getAnchorRect(composer: HTMLElement): DOMRect | undefined {
 function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
   if (!view) return
   const current = view
+  const resultSource = current.resultSource ?? current.source
+  const resultHasFormatting = current.resultHasFormatting ?? current.hasFormatting
+  const resultPreservedTokens = current.resultPreservedTokens ?? current.preservedTokens
   const outdated = Boolean(
-    current.result && !current.loading && readComposerText(composer) !== current.source,
+    current.result && !current.loading && extractComposerDraft(composer).markdown !== resultSource,
   )
-  const signature = JSON.stringify([current, outdated, copiedKey])
+  const signature = JSON.stringify([current, outdated, copiedKey, applying])
   // Rebuilding on every tick would drop hover state and hide tooltips.
   if (panel.dataset.signature === signature) return
   panel.dataset.signature = signature
   hideTip()
   const scrollTop = panel.querySelector<HTMLElement>(".body")?.scrollTop ?? 0
+  const focusedAction =
+    shadow?.activeElement instanceof HTMLElement && panel.contains(shadow.activeElement)
+      ? shadow.activeElement.dataset.action
+      : undefined
+  const panelHadFocus = Boolean(
+    shadow?.activeElement &&
+    (shadow.activeElement === panel || panel.contains(shadow.activeElement)),
+  )
   panel.replaceChildren()
 
   const head = document.createElement("div")
@@ -351,13 +678,15 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
   actions.className = "actions"
   actions.append(
     iconButton({
+      action: "retranslate",
       icon: current.loading ? ICONS.LoaderCircle : ICONS.RotateCw,
       title: "Translate again",
       label: "Translate the current draft again",
-      disabled: current.loading,
+      disabled: current.loading || applying,
       onClick: () => void translateDraft(),
     }),
     iconButton({
+      action: "close",
       icon: ICONS.X,
       title: "Close",
       label: "Close the Slacktor translation",
@@ -374,16 +703,26 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
     body.append(statusRow("Translating…", true))
   }
   if (result) {
+    const allowedUrls = extractUrlsFromMarkdown(resultSource)
     body.append(
       section({
         key: "translation",
         label: `Translate to · ${result.targetLanguage}`,
         text: result.translation,
+        preservedTokens: resultPreservedTokens,
+        allowedUrls,
         copyLabel: `Copy ${result.targetLanguage} translation`,
         apply: {
           label: `Replace Slack draft with ${result.targetLanguage} translation`,
-          disabled: current.loading,
-          onClick: () => void applyTranslation(composer, result),
+          disabled: current.loading || applying,
+          onClick: () =>
+            void applyTranslation(
+              composer,
+              result,
+              resultPreservedTokens,
+              resultHasFormatting,
+              allowedUrls,
+            ),
         },
         copyDisabled: current.loading,
       }),
@@ -392,6 +731,8 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
         key: "back",
         label: `Then translate back to · ${result.backTranslationLanguage}`,
         text: result.backTranslation,
+        preservedTokens: resultPreservedTokens,
+        allowedUrls,
         copyLabel: `Copy ${result.backTranslationLanguage} translation`,
         copyDisabled: current.loading,
       }),
@@ -405,9 +746,23 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
 
   panel.append(head, body)
   body.scrollTop = scrollTop
+
+  if (focusedAction) {
+    const targetBtn = panel.querySelector<HTMLButtonElement>(
+      `button[data-action="${focusedAction}"]`,
+    )
+    if (targetBtn && !targetBtn.disabled) {
+      targetBtn.focus({ preventScroll: true })
+    } else if (panelHadFocus) {
+      panel.focus({ preventScroll: true })
+    }
+  } else if (panelHadFocus) {
+    panel.focus({ preventScroll: true })
+  }
 }
 
 function iconButton(options: {
+  action: string
   icon: string
   title: string
   label: string
@@ -416,7 +771,9 @@ function iconButton(options: {
 }): HTMLButtonElement {
   const button = document.createElement("button")
   button.type = "button"
+  button.dataset.action = options.action
   button.innerHTML = options.icon
+  button.title = options.title
   button.dataset.tip = options.title
   button.setAttribute("aria-label", options.label)
   button.disabled = Boolean(options.disabled)
@@ -428,6 +785,8 @@ function section(options: {
   key: string
   label: string
   text: string
+  preservedTokens: ComposerPreservedToken[]
+  allowedUrls: ReadonlySet<string>
   copyLabel: string
   copyDisabled?: boolean
   apply?: { label: string; disabled?: boolean; onClick: () => void }
@@ -442,6 +801,7 @@ function section(options: {
   actions.className = "actions"
   actions.append(
     iconButton({
+      action: `copy-${options.key}`,
       icon: copiedKey === options.key ? ICONS.Check : ICONS.Copy,
       title: "Copy",
       label: options.copyLabel,
@@ -452,6 +812,7 @@ function section(options: {
   if (options.apply) {
     actions.append(
       iconButton({
+        action: `apply-${options.key}`,
         icon: ICONS.TextCursorInput,
         title: "Replace draft with translation",
         label: options.apply.label,
@@ -463,7 +824,12 @@ function section(options: {
   head.append(label, actions)
   const text = document.createElement("div")
   text.className = "text"
-  text.textContent = options.text
+  const { html } = markdownToComposerHtml(options.text, options.preservedTokens, {
+    forceBlockWrapper: true,
+    previewLinks: true,
+    allowedUrls: options.allowedUrls,
+  })
+  text.innerHTML = html
   wrapper.append(head, text)
   return wrapper
 }
@@ -518,19 +884,32 @@ function errorRow(error: { message: string; retryable: boolean }, hasResult: boo
 
 async function translateDraft(): Promise<void> {
   const composer = activeComposer
-  if (!composer || view?.loading) return
-  const text = readComposerText(composer)
-  if (!text) return
+  if (!composer || view?.loading || applying) return
+  const draft = extractComposerDraft(composer)
+  if (!draft.plainText || !draft.markdown.trim()) return
 
   const requestId = crypto.randomUUID()
   currentRequestId = requestId
-  view = { source: text, result: view?.result, loading: true }
+  view = {
+    source: draft.markdown,
+    hasFormatting: draft.hasFormatting,
+    preservedTokens: draft.preservedTokens,
+    result: view?.result,
+    resultSource: view?.result ? (view.resultSource ?? view.source) : undefined,
+    resultHasFormatting: view?.result
+      ? (view.resultHasFormatting ?? view.hasFormatting)
+      : undefined,
+    resultPreservedTokens: view?.result
+      ? (view.resultPreservedTokens ?? view.preservedTokens)
+      : undefined,
+    loading: true,
+  }
   scheduleRender()
 
   const request: ComposerTranslateRequest = {
     type: "composer-translate",
     requestId,
-    text,
+    text: draft.markdown,
     thread: findThreadInfo(composer),
   }
   try {
@@ -538,20 +917,29 @@ async function translateDraft(): Promise<void> {
       ComposerTranslateResponse | undefined
     if (currentRequestId !== requestId) return
     if (!response) {
-      failRequest(text, "Slacktor did not respond. Try again.", true)
+      failRequest(draft, "Slacktor did not respond. Try again.", true)
     } else if (response.ok) {
-      view = { source: text, result: response, loading: false }
+      view = {
+        source: draft.markdown,
+        hasFormatting: draft.hasFormatting,
+        preservedTokens: draft.preservedTokens,
+        result: response,
+        resultSource: draft.markdown,
+        resultHasFormatting: draft.hasFormatting,
+        resultPreservedTokens: draft.preservedTokens,
+        loading: false,
+      }
     } else if (response.cancelled) {
       closePanel()
       return
     } else {
-      failRequest(text, response.error, true)
+      failRequest(draft, response.error, true)
     }
   } catch (error) {
     if (currentRequestId !== requestId) return
     const invalidated = error instanceof Error && error.message.includes("context invalidated")
     failRequest(
-      text,
+      draft,
       invalidated
         ? "Slacktor was updated. Reload Slack to continue."
         : "Could not reach Slacktor. Try again.",
@@ -561,26 +949,114 @@ async function translateDraft(): Promise<void> {
   scheduleRender()
 }
 
-function failRequest(source: string, message: string, retryable: boolean): void {
-  // A failed refresh keeps the previous result so it can still be copied or applied.
-  view = { source, result: view?.result, loading: false, error: { message, retryable } }
+function failRequest(draft: ComposerDraft, message: string, retryable: boolean): void {
+  // Only keep the previous result when the failed refresh was for the exact same draft;
+  // otherwise clear it so a stale translation is never shown as current or applied.
+  const canKeepPreviousResult =
+    Boolean(view?.result) && (view?.resultSource ?? view?.source) === draft.markdown
+  view = {
+    source: draft.markdown,
+    hasFormatting: draft.hasFormatting,
+    preservedTokens: draft.preservedTokens,
+    result: canKeepPreviousResult ? view?.result : undefined,
+    resultSource: canKeepPreviousResult ? (view?.resultSource ?? view?.source) : undefined,
+    resultHasFormatting: canKeepPreviousResult
+      ? (view?.resultHasFormatting ?? view?.hasFormatting)
+      : undefined,
+    resultPreservedTokens: canKeepPreviousResult
+      ? (view?.resultPreservedTokens ?? view?.preservedTokens)
+      : undefined,
+    loading: false,
+    error: { message, retryable },
+  }
+}
+
+function extractRawConversationId(root: ParentNode): string | undefined {
+  for (const node of findMessageNodes(root)) {
+    const direct =
+      node.dataset.msgChannelId ??
+      node.dataset.channelId ??
+      node.querySelector<HTMLElement>("[data-message-channel]")?.dataset.messageChannel
+    if (direct) return direct
+    const permalink = node.querySelector<HTMLAnchorElement>("a[href*='/archives/']")?.href
+    const match = permalink?.match(/\/archives\/([A-Z0-9]+)(?:\/|$|\?)/i)
+    if (match?.[1]) return match[1]
+  }
+  return undefined
+}
+
+function extractRawThreadRootTs(root: ParentNode): string | undefined {
+  const nodes = findMessageNodes(root)
+  for (const node of nodes) {
+    const direct = node.dataset.threadTs ?? node.dataset.threadRootTs
+    if (direct && !direct.includes("x")) return normalizeSlackMessageId(direct)
+    const threadHref = node.querySelector<HTMLAnchorElement>("a[href*='thread_ts=']")?.href
+    if (threadHref) {
+      const match = threadHref.match(/[?&]thread_ts=([0-9.]+)/)
+      if (match?.[1]) return match[1]
+    }
+  }
+  const firstNode = nodes[0]
+  if (firstNode) {
+    const permalink = firstNode.querySelector<HTMLAnchorElement>(
+      "a.c-timestamp[href*='/p'], a[href*='/archives/'][href*='/p']",
+    )?.href
+    const permalinkMatch = permalink?.match(/\/p(\d{10})(\d{6})(?:\/|$|\?)/)
+    if (permalinkMatch) return `${permalinkMatch[1]}.${permalinkMatch[2]}`
+    const rawTs = firstNode.dataset.msgTs ?? firstNode.dataset.ts
+    if (rawTs && !rawTs.includes("x")) return normalizeSlackMessageId(rawTs)
+  }
+  return undefined
 }
 
 function findThreadInfo(composer: HTMLElement): ComposerTranslateRequest["thread"] {
-  const panel = composer.closest<HTMLElement>(THREAD_PANEL_SELECTOR)
-  if (panel) {
-    // Read the thread from the messages shown in the panel, not from the URL:
-    // the URL describes the open channel, which can differ from the thread's.
-    const messages = findMessageNodes(panel).flatMap((node) => extractMessage(node) ?? [])
-    const conversationId = messages.find((message) => message.conversationId)?.conversationId
+  const routeWorkspaceMatch = window.location.pathname.match(/\/client\/([A-Z0-9]+)/i)
+  const threadPanel = composer.closest<HTMLElement>(DEDICATED_THREAD_PANEL_SELECTOR)
+  if (threadPanel) {
+    // Read the thread from the messages shown in the panel first, falling back to
+    // raw container attributes or the /thread/<cid>-<ts> URL when the root has no text.
+    const messages = findMessageNodes(threadPanel).flatMap((node) => extractMessage(node) ?? [])
+    const threadRouteMatch = window.location.pathname.match(
+      /\/thread\/([A-Z0-9]+)-(\d{10}\.\d{6})/i,
+    )
+    const workspaceId =
+      messages.find((message) => message.workspaceId)?.workspaceId ?? routeWorkspaceMatch?.[1]
+    const conversationId =
+      messages.find((message) => message.conversationId)?.conversationId ??
+      extractRawConversationId(threadPanel) ??
+      threadRouteMatch?.[1]
     const threadRootTs =
-      messages.find((message) => message.threadRootTs)?.threadRootTs ?? messages[0]?.timestamp
+      messages.find((message) => message.threadRootTs)?.threadRootTs ??
+      messages[0]?.timestamp ??
+      extractRawThreadRootTs(threadPanel) ??
+      threadRouteMatch?.[2]
     if (conversationId && threadRootTs) {
       return {
-        workspaceId: messages.find((message) => message.workspaceId)?.workspaceId,
+        workspaceId,
         conversationId,
         threadRootTs,
       }
+    }
+    return undefined
+  }
+
+  // Non-thread flexpane (e.g. split-view DM/channel or huddle chat): resolve strictly
+  // from messages inside that flexpane without fabricating threadRootTs or leaking main channel.
+  const flexpane = composer.closest<HTMLElement>(THREAD_PANEL_SELECTOR)
+  if (flexpane) {
+    const flexpaneMessages = findMessageNodes(flexpane)
+      .slice(-5)
+      .flatMap((node) => extractMessage(node) ?? [])
+    const conversationId =
+      flexpaneMessages.find((message) => message.conversationId)?.conversationId ??
+      extractRawConversationId(flexpane)
+    if (!conversationId) return undefined
+    const workspaceId =
+      flexpaneMessages.find((message) => message.workspaceId)?.workspaceId ??
+      routeWorkspaceMatch?.[1]
+    return {
+      workspaceId,
+      conversationId,
     }
   }
 
@@ -602,14 +1078,26 @@ function findThreadInfo(composer: HTMLElement): ComposerTranslateRequest["thread
   }
 }
 
-async function applyTranslation(composer: HTMLElement, result: TranslationResult): Promise<void> {
+async function applyTranslation(
+  composer: HTMLElement,
+  result: TranslationResult,
+  preservedTokens: ComposerPreservedToken[],
+  hasFormatting: boolean,
+  allowedUrls: ReadonlySet<string>,
+): Promise<void> {
+  if (applying) return
   if (!composer.isConnected) {
     closePanel()
     return
   }
   applying = true
+  scheduleRender()
   try {
-    const outcome = await replaceComposerText(composer, result.translation)
+    const outcome = await replaceComposerText(composer, result.translation, {
+      preservedTokens,
+      hasFormatting,
+      allowedUrls,
+    })
     if (outcome.ok) {
       closePanel()
       return
@@ -626,7 +1114,45 @@ function nextFrame(): Promise<void> {
 }
 
 function normalizeText(text: string): string {
-  return text.replace(/\s+/g, " ").trim()
+  return text
+    .replace(/[\u200b\uFEFF]/g, "")
+    .replace(/\uFE0F/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+const SLACK_SHORTCODE_RE =
+  /(?<![a-zA-Z0-9/]):[a-zA-Z0-9_+-]+(?:::skin-tone-[1-6])?:(?![a-zA-Z0-9/])/g
+const UNICODE_EMOJI_SEQUENCE_RE =
+  /(?:\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation}|\u2640|\u2642|\u2695|\u2696|\u2708)(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu
+
+function replaceEmojisWithPlaceholder(text: string): string {
+  return text.replace(SLACK_SHORTCODE_RE, "\uFFFC").replace(UNICODE_EMOJI_SEQUENCE_RE, "\uFFFC")
+}
+
+function doesComposerMatchInsertedText(composer: HTMLElement, expectedText: string): boolean {
+  const expected = normalizeText(expectedText)
+  const actualByText = normalizeText(extractComposerDomText(composer, "text"))
+  if (actualByText === expected) return true
+
+  const actualByShortcode = normalizeText(extractComposerDomText(composer, "shortcode"))
+  if (actualByShortcode === expected) return true
+
+  let canonicalExpected = expectedText
+  for (const img of Array.from(composer.querySelectorAll<HTMLImageElement>("img"))) {
+    const shortcode = img.dataset.stringifyEmoji
+    const alt = img.getAttribute("alt")
+    if (shortcode && alt && shortcode !== alt) {
+      canonicalExpected = canonicalExpected.split(shortcode).join(alt)
+    }
+  }
+  if (actualByText === normalizeText(canonicalExpected)) return true
+
+  const actualWithPlaceholders = normalizeText(
+    replaceEmojisWithPlaceholder(extractComposerDomText(composer, "placeholder")),
+  )
+  const expectedWithPlaceholders = normalizeText(replaceEmojisWithPlaceholder(expectedText))
+  return actualWithPlaceholders === expectedWithPlaceholders
 }
 
 function selectComposerContents(composer: HTMLElement): boolean {
@@ -643,36 +1169,95 @@ function selectComposerContents(composer: HTMLElement): boolean {
 async function replaceComposerText(
   composer: HTMLElement,
   text: string,
+  options: {
+    preservedTokens: ComposerPreservedToken[]
+    hasFormatting: boolean
+    allowedUrls: ReadonlySet<string>
+  },
 ): Promise<{ ok: boolean; error?: string }> {
   const previousText = readComposerText(composer)
-  const expected = normalizeText(text)
-  const matches = () => normalizeText(readComposerText(composer)) === expected
+  const { html, plainText } = markdownToComposerHtml(text, options.preservedTokens, {
+    allowedUrls: options.allowedUrls,
+  })
+  const isPlainTextOnly = composer.getAttribute("contenteditable") === "plaintext-only"
+  const shouldInsertHtml =
+    !isPlainTextOnly &&
+    (options.hasFormatting ||
+      hasMarkdownFormatting(text) ||
+      text.includes("\n") ||
+      options.preservedTokens.length > 0)
+  const expectedHtmlPlain = extractPlainTextFromHtml(html)
 
-  const insertions: Array<() => void> = [
-    // insertText keeps the editor undo stack, so Cmd+Z restores the draft.
-    () => void document.execCommand("insertText", false, text),
-    () => {
-      const data = new DataTransfer()
-      data.setData("text/plain", text)
-      composer.dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
-      )
-    },
-  ]
+  const insertPlainPaste = () => {
+    const data = new DataTransfer()
+    data.setData("text/plain", plainText)
+    composer.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    )
+  }
 
-  for (const insert of insertions) {
+  const attempts: Array<{ run: () => void; expected: string[] }> = shouldInsertHtml
+    ? [
+        {
+          // Rich paste with text/html + text/plain preserves Quill formatting, lists, links, and mentions.
+          run: () => {
+            const data = new DataTransfer()
+            data.setData("text/html", html)
+            data.setData("text/plain", plainText)
+            composer.dispatchEvent(
+              new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+            )
+          },
+          expected: [expectedHtmlPlain, plainText],
+        },
+        {
+          run: () => void document.execCommand("insertHTML", false, html),
+          expected: [expectedHtmlPlain, plainText],
+        },
+        {
+          run: () => void document.execCommand("insertText", false, plainText),
+          expected: [plainText, expectedHtmlPlain],
+        },
+        {
+          run: insertPlainPaste,
+          expected: [plainText, expectedHtmlPlain],
+        },
+      ]
+    : [
+        {
+          // insertText keeps the editor undo stack, so Cmd/Ctrl+Z restores the draft.
+          run: () => void document.execCommand("insertText", false, plainText),
+          expected: [plainText],
+        },
+        {
+          run: insertPlainPaste,
+          expected: [plainText],
+        },
+      ]
+
+  for (const attempt of attempts) {
     if (!selectComposerContents(composer)) {
       return { ok: false, error: "Slack composer could not receive focus." }
     }
     // Rich editors sync their own selection model asynchronously. Inserting
     // before that happens replaces the wrong range or nothing at all.
     await nextFrame()
-    insert()
+    try {
+      attempt.run()
+    } catch {
+      // ClipboardEvent / DataTransfer may be unavailable in non-standard environments; fall through.
+    }
     await nextFrame()
-    if (matches()) return { ok: true }
+    if (attempt.expected.some((exp) => doesComposerMatchInsertedText(composer, exp))) {
+      return { ok: true }
+    }
     // A failed attempt may have cleared the draft. Restore it before retrying.
-    if (normalizeText(readComposerText(composer)) !== normalizeText(previousText)) {
-      document.execCommand("undo")
+    if (!doesComposerMatchInsertedText(composer, previousText)) {
+      try {
+        document.execCommand("undo")
+      } catch {
+        // Best-effort undo.
+      }
       await nextFrame()
     }
   }
@@ -710,6 +1295,14 @@ function fallbackCopy(text: string): void {
 }
 
 function closePanel(): void {
+  const shouldRestoreFocus =
+    !isTerminated &&
+    Boolean(panelEl) &&
+    Boolean(activeComposer?.isConnected) &&
+    (document.activeElement === host ||
+      Boolean(shadow?.activeElement) ||
+      document.activeElement === document.body ||
+      document.activeElement === null)
   const requestId = currentRequestId
   if (view?.loading && requestId) {
     // Stop the provider request so a closed popover does not keep spending tokens.
@@ -723,5 +1316,12 @@ function closePanel(): void {
   }
   currentRequestId = undefined
   view = undefined
+  if (panelEl) {
+    panelEl.remove()
+    panelEl = undefined
+  }
+  if (shouldRestoreFocus) {
+    activeComposer?.focus({ preventScroll: true })
+  }
   scheduleRender()
 }

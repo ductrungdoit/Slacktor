@@ -32,6 +32,7 @@ export function QuickTranslateTab({
   onOpenSettings,
 }: QuickTranslateTabProps) {
   const {
+    loaded,
     draft,
     targetLanguage,
     results,
@@ -116,7 +117,7 @@ export function QuickTranslateTab({
       <div className="flex gap-2">
         <Button
           className="flex-1"
-          disabled={translating || languagesConflict}
+          disabled={!loaded || translating || languagesConflict}
           onClick={() =>
             void translate().catch((error: unknown) => {
               toast.error(
@@ -128,7 +129,7 @@ export function QuickTranslateTab({
           {translating ? <Loader2 className="animate-spin" /> : null}
           Translate
         </Button>
-        <Button variant="outline" onClick={clearSource}>
+        <Button variant="outline" disabled={!loaded} onClick={clearSource}>
           Clear
         </Button>
       </div>
@@ -140,7 +141,10 @@ export function QuickTranslateTab({
             label={results.targetLanguage}
             text={results.translation}
             onCopy={() =>
-              void quick.copyResult(QuickResultKey.Translation).then(() => toast.success("Copied"))
+              void quick
+                .copyResult(QuickResultKey.Translation)
+                .then(() => toast.success("Copied"))
+                .catch(() => toast.error("Could not copy to clipboard."))
             }
           />
           <QuickResultCard
@@ -151,6 +155,7 @@ export function QuickTranslateTab({
               void quick
                 .copyResult(QuickResultKey.BackTranslation)
                 .then(() => toast.success("Copied"))
+                .catch(() => toast.error("Could not copy to clipboard."))
             }
           />
         </div>

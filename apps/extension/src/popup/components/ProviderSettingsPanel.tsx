@@ -1,5 +1,5 @@
 import { Eye, EyeOff, Loader2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { UseFormReturn } from "react-hook-form"
 import { z } from "zod"
 
@@ -28,31 +28,23 @@ import type { useProviderSettings } from "@/hooks/useProviderSettings"
 import { toast } from "@/hooks/useToast"
 
 import { LANGUAGE_OPTIONS } from "../../shared/languages"
-import type { ProviderSettings } from "../../shared/settings"
+import { type ProviderSettings, validateProviderBaseUrl } from "../../shared/settings"
 
 export const providerSettingsSchema = z.object({
   baseUrl: z
     .string()
+    .trim()
     .min(1, "AI endpoint is required.")
-    .refine(
-      (v) => {
-        try {
-          const url = new URL(v)
-          return (
-            url.protocol === "https:" ||
-            (url.protocol === "http:" &&
-              (url.hostname === "localhost" || url.hostname === "127.0.0.1"))
-          )
-        } catch {
-          return false
-        }
-      },
-      { message: "Must be an HTTPS URL, or HTTP on localhost." },
-    ),
-  model: z.string().min(1, "Model name is required."),
-  apiKey: z.string().min(1, "API key is required."),
-  targetLanguage: z.string().min(1, "Target language is required."),
-  customPrompt: z.string().max(2000, "Max 2 000 characters."),
+    .superRefine((v, ctx) => {
+      const validation = validateProviderBaseUrl(v)
+      if (!validation.ok) {
+        ctx.addIssue({ code: "custom", message: validation.error })
+      }
+    }),
+  model: z.string().trim().min(1, "Model name is required."),
+  apiKey: z.string().trim().min(1, "API key is required."),
+  targetLanguage: z.string().trim().min(1, "Target language is required."),
+  customPrompt: z.string().trim().max(2000, "Max 2 000 characters."),
 })
 
 export type ProviderFormValues = z.infer<typeof providerSettingsSchema>
@@ -78,19 +70,18 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
   const [apiKeyVisible, setApiKeyVisible] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const initializedRef = useRef(false)
 
-  const { draft, loaded, updateDraft, save, testProvider } = provider
-
-  const watchedValues = form.watch()
+  const { saved, loaded, save, testProvider } = provider
 
   const showError = (error: unknown, fallback: string) =>
     toast.error(error instanceof Error ? error.message : fallback)
 
-  const handleSave = form.handleSubmit(async () => {
+  const handleSave = form.handleSubmit(async (values) => {
     setSaving(true)
     try {
-      await save()
-      form.reset(form.getValues())
+      const savedSettings = await save(values)
+      form.reset(toProviderFormValues(savedSettings))
       toast.success("Provider settings saved.")
     } catch (error) {
       showError(error, "Could not save provider settings or endpoint permission was denied.")
@@ -104,9 +95,12 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
     if (!valid) return
     setTesting(true)
     try {
-      await testProvider()
-      form.reset(form.getValues())
-      toast.success("Provider test succeeded. Settings saved.")
+      await testProvider(form.getValues())
+      toast.success(
+        form.formState.isDirty
+          ? "Provider test succeeded. Save settings to apply changes."
+          : "Provider test succeeded.",
+      )
     } catch (error) {
       showError(error, "Provider test failed.")
     } finally {
@@ -115,25 +109,10 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
   }
 
   useEffect(() => {
-    if (!loaded) return
-    form.reset(toProviderFormValues(draft))
-  }, [loaded])
-
-  useEffect(() => {
-    updateDraft({
-      baseUrl: watchedValues.baseUrl,
-      model: watchedValues.model,
-      apiKey: watchedValues.apiKey,
-      targetLanguage: watchedValues.targetLanguage,
-      customPrompt: watchedValues.customPrompt,
-    })
-  }, [
-    watchedValues.baseUrl,
-    watchedValues.model,
-    watchedValues.apiKey,
-    watchedValues.targetLanguage,
-    watchedValues.customPrompt,
-  ])
+    if (!loaded || initializedRef.current) return
+    initializedRef.current = true
+    form.reset(toProviderFormValues(saved))
+  }, [form, loaded, saved])
 
   return (
     <Form {...form}>
@@ -151,16 +130,9 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
                   <FormItem>
                     <FormLabel>AI endpoint</FormLabel>
                     <FormControl>
-                      <Input
-                        {...field}
-                        id="base-url"
-                        type="url"
-                        placeholder="https://api.example.com/v1"
-                        aria-describedby="base-url-error"
-                        aria-invalid={!!form.formState.errors.baseUrl}
-                      />
+                      <Input {...field} type="url" placeholder="https://api.example.com/v1" />
                     </FormControl>
-                    <FormMessage id="base-url-error" />
+                    <FormMessage />
                   </FormItem>
                 )}
               />
@@ -172,12 +144,7 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
                   <FormItem>
                     <FormLabel>Model</FormLabel>
                     <FormControl>
-                      <Input
-                        {...field}
-                        id="model"
-                        placeholder="gpt-4o-mini"
-                        aria-invalid={!!form.formState.errors.model}
-                      />
+                      <Input {...field} placeholder="gpt-4o-mini" />
                     </FormControl>
                     <FormMessage />
                   </FormItem>
@@ -190,33 +157,31 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
                 render={({ field }) => (
                   <FormItem>
                     <FormLabel>API key</FormLabel>
-                    <FormControl>
-                      <div className="flex gap-1.5">
+                    <div className="flex gap-1.5">
+                      <FormControl>
                         <Input
                           {...field}
-                          id="api-key"
                           type={apiKeyVisible ? "text" : "password"}
                           placeholder="sk-..."
-                          aria-invalid={!!form.formState.errors.apiKey}
                         />
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="icon"
-                              aria-label={apiKeyVisible ? "Hide API key" : "Show API key"}
-                              onClick={() => setApiKeyVisible((v) => !v)}
-                            >
-                              {apiKeyVisible ? <EyeOff /> : <Eye />}
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>
-                            {apiKeyVisible ? "Hide API key" : "Show API key"}
-                          </TooltipContent>
-                        </Tooltip>
-                      </div>
-                    </FormControl>
+                      </FormControl>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="icon"
+                            aria-label={apiKeyVisible ? "Hide API key" : "Show API key"}
+                            onClick={() => setApiKeyVisible((v) => !v)}
+                          >
+                            {apiKeyVisible ? <EyeOff /> : <Eye />}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {apiKeyVisible ? "Hide API key" : "Show API key"}
+                        </TooltipContent>
+                      </Tooltip>
+                    </div>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -244,21 +209,21 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
                 name="targetLanguage"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Translate to</FormLabel>
-                    <FormControl>
-                      <Select value={field.value} onValueChange={field.onChange}>
+                    <FormLabel htmlFor="target-language">Translate to</FormLabel>
+                    <Select value={field.value} onValueChange={field.onChange}>
+                      <FormControl>
                         <SelectTrigger ref={field.ref} id="target-language" className="w-full">
                           <SelectValue placeholder="Select language" />
                         </SelectTrigger>
-                        <SelectContent>
-                          {LANGUAGE_OPTIONS.map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
-                              {option.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </FormControl>
+                      </FormControl>
+                      <SelectContent>
+                        {LANGUAGE_OPTIONS.map((option) => (
+                          <SelectItem key={option.value} value={option.value}>
+                            {option.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -273,7 +238,6 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
                     <FormControl>
                       <Textarea
                         {...field}
-                        id="custom-prompt"
                         rows={3}
                         maxLength={2000}
                         placeholder="Example: Keep product names in English and use our team's terminology."

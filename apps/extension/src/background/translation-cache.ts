@@ -26,12 +26,39 @@ type TranslationCacheEntry = {
 const STORE_NAME = "translations"
 const TRANSLATION_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
-export async function checkAndMigrateTranslationCache(): Promise<{
+export type MigrationResult = {
   cacheCleared: boolean
   contextCleared: boolean
   summariesCleared: boolean
   isVersionUpgrade: boolean
-}> {
+}
+
+let migrationPromise: Promise<MigrationResult> | undefined
+let initialMigrationDone = false
+
+export function checkAndMigrateTranslationCache(): Promise<MigrationResult> {
+  if (migrationPromise) return migrationPromise
+  const run = runTranslationCacheMigration().then(
+    (result) => {
+      initialMigrationDone = true
+      migrationPromise = undefined
+      return result
+    },
+    (error: unknown) => {
+      migrationPromise = undefined
+      throw error
+    },
+  )
+  migrationPromise = run
+  return run
+}
+
+export async function ensureCacheMigrated(): Promise<void> {
+  if (initialMigrationDone && !migrationPromise) return
+  await checkAndMigrateTranslationCache().catch(() => undefined)
+}
+
+async function runTranslationCacheMigration(): Promise<MigrationResult> {
   const stored = await chrome.storage.local.get([
     "lastClearedCacheVersion",
     "lastClearedContextVersion",
@@ -76,6 +103,7 @@ export async function getCachedTranslation(
   settings: ProviderSettings,
   _context: ThreadContextPlan = { recentMessages: [] },
 ): Promise<string | undefined> {
+  await ensureCacheMigrated()
   const id = getTranslationCacheId(message, settings)
   const entry = await getEntry(id)
   if (!entry) return undefined
@@ -97,6 +125,7 @@ export async function cacheTranslation(
   translation: string,
   _context: ThreadContextPlan = { recentMessages: [] },
 ): Promise<void> {
+  await ensureCacheMigrated()
   const database = await openDatabase()
   const entry: TranslationCacheEntry = {
     id: getTranslationCacheId(message, settings),

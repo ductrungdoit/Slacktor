@@ -1,4 +1,13 @@
-import { providerFetch, ProviderTimeoutError } from "./provider-fetch"
+import {
+  cancelProviderResponse,
+  delay,
+  providerFetch,
+  ProviderTimeoutError,
+  readProviderJson,
+  readProviderText,
+} from "./provider-fetch"
+
+export { cancelProviderResponse, ProviderTimeoutError, readProviderJson, readProviderText }
 
 const MAX_ATTEMPTS = 2
 
@@ -25,6 +34,8 @@ export async function providerRequest(
         endpoint,
         {
           method: "POST",
+          credentials: "omit",
+          redirect: "error",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
@@ -37,6 +48,7 @@ export async function providerRequest(
       if (response.ok || !isRetriableStatus(response.status) || attempt === MAX_ATTEMPTS - 1) {
         return response
       }
+      await cancelProviderResponse(response)
       await waitBeforeRetry(attempt, signal, onRetryStateChange)
     } catch (error) {
       lastError = error
@@ -72,18 +84,4 @@ function isRetriableStatus(status: number): boolean {
 
 function retryDelayMs(attempt: number): number {
   return 400 * 2 ** attempt + Math.floor(Math.random() * 200)
-}
-
-function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(resolve, milliseconds)
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timeout)
-        reject(new DOMException("Translation terminated.", "AbortError"))
-      },
-      { once: true },
-    )
-  })
 }

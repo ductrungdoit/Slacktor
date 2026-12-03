@@ -26,7 +26,10 @@ let settings: PublicSettings = {
 type QueuedTranslation = {
   messageId: string
   targets: Map<TranslationController, (priority?: boolean) => Promise<string | undefined>>
+  activeController?: TranslationController
+  starting?: boolean
   started: boolean
+  forceRefresh: boolean
   result?: Promise<string | undefined>
   usesBackgroundSlot: boolean
   manualPriority: boolean
@@ -45,17 +48,50 @@ const controllersByRequestId = new Map<
   string,
   { controller: TranslationController; messageKey: string }
 >()
+const MAX_MESSAGE_STATE_ENTRIES = 1000
+export const MAX_RECENT_MESSAGE_ALIASES = 500
+
 const completedTranslationsByMessage = new Map<string, string>()
 const stoppedMessageKeys = new Set<string>()
 const failedMessageKeys = new Map<string, string>()
 const outdatedMessageKeys = new Set<string>()
 const manuallyRequestedMessageKeys = new Set<string>()
 type MessageLifecycleState = {
+  sourceText: string
   firstSeenAt: number
   lastUpdatedAt: number
   wasEdited: boolean
   wasExpanded: boolean
   stabilizationTimer?: number
+}
+
+function setBoundedMap<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxSize = MAX_MESSAGE_STATE_ENTRIES,
+): void {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey)
+    }
+  }
+  map.set(key, value)
+}
+
+function addBoundedSet<K>(set: Set<K>, key: K, maxSize = MAX_MESSAGE_STATE_ENTRIES): void {
+  if (set.has(key)) {
+    set.delete(key)
+  } else if (set.size >= maxSize) {
+    const oldestKey = set.keys().next().value
+    if (oldestKey !== undefined) {
+      set.delete(oldestKey)
+    }
+  }
+  set.add(key)
 }
 const messageLifecycleByKey = new Map<string, MessageLifecycleState>()
 const STREAM_STABILIZATION_DELAY_MS = 450
@@ -73,6 +109,7 @@ const recentMessageAliases = new Map<
 const MESSAGE_ALIAS_WINDOW_MS = 15_000
 const NEW_MESSAGE_WINDOW_SECONDS = 30
 let queueSequence = 0
+let cacheEpoch = 0
 let queueRunTimer: number | undefined
 let activeObserver: MutationObserver | undefined
 let isObserverTerminated = false
@@ -112,17 +149,20 @@ function shutdownObserver(): void {
     queueRunTimer = undefined
   }
   clearAllStabilizationTimers()
+  const translatingControllers: TranslationController[] = []
+  for (const messageControllers of controllers.values()) {
+    for (const ctrl of messageControllers) {
+      if (ctrl.isTranslating?.()) {
+        translatingControllers.push(ctrl)
+      }
+    }
+  }
   cancelAllTranslationJobs()
   autoTranslationQueue.length = 0
   controllersByRequestId.clear()
 
-  for (const messageControllers of controllers.values()) {
-    for (const ctrl of messageControllers) {
-      if (ctrl.isTranslating?.()) {
-        ctrl.cancel()
-        ctrl.showRetry?.("Extension reloaded. Please refresh Slack (F5).")
-      }
-    }
+  for (const ctrl of translatingControllers) {
+    ctrl.showRetry?.("Extension reloaded. Please refresh Slack (F5).")
   }
 }
 export const THREAD_PANEL_SELECTOR = [
@@ -134,7 +174,12 @@ export const THREAD_PANEL_SELECTOR = [
   ".p-flexpane",
 ].join(", ")
 
-async function inspect(node: HTMLElement): Promise<void> {
+type InspectOptions = {
+  skipAutoEnqueue?: boolean
+  ignoreCachedTranslation?: boolean
+}
+
+async function inspect(node: HTMLElement, options?: InspectOptions): Promise<void> {
   try {
     if (isObserverTerminated || !isRuntimeAvailable()) {
       shutdownObserver()
@@ -144,11 +189,15 @@ async function inspect(node: HTMLElement): Promise<void> {
     const message = extractMessage(node)
     const anchor = getTranslationAnchor(node)
     if (message && anchor) {
+      const inspectEpoch = cacheEpoch
       const messageKey = resolveMessageKey(message)
       const now = Date.now()
       let lifecycle = messageLifecycleByKey.get(messageKey)
+      let isNewLifecycle = false
       if (!lifecycle) {
+        isNewLifecycle = true
         lifecycle = {
+          sourceText: message.sourceText,
           firstSeenAt: now,
           lastUpdatedAt: now,
           wasEdited: Boolean(message.isEdited),
@@ -186,7 +235,7 @@ async function inspect(node: HTMLElement): Promise<void> {
         (translation) => {
           failedMessageKeys.delete(messageKey)
           outdatedMessageKeys.delete(messageKey)
-          completedTranslationsByMessage.set(messageKey, translation)
+          setBoundedMap(completedTranslationsByMessage, messageKey, translation)
           const messageControllers = controllers.get(messageKey)
           if (messageControllers) {
             for (const ctrl of messageControllers) {
@@ -201,14 +250,17 @@ async function inspect(node: HTMLElement): Promise<void> {
             controllersByRequestId.set(requestId, { controller, messageKey })
           }
           if (manual) {
-            manuallyRequestedMessageKeys.add(messageKey)
+            addBoundedSet(manuallyRequestedMessageKeys, messageKey)
           }
           if (forceRefresh || urgent || manual) {
             completedTranslationsByMessage.delete(messageKey)
             failedMessageKeys.delete(messageKey)
             stoppedMessageKeys.delete(messageKey)
             outdatedMessageKeys.delete(messageKey)
-            cancelTranslationJobForMessage(messageKey, controller)
+            const activeJob = queuedTranslations.get(messageKey)
+            if (!(activeJob && activeJob.activeController === controller && activeJob.starting)) {
+              cancelTranslationJobForMessage(messageKey, controller)
+            }
           }
           const messageControllers = controllers.get(messageKey)
           if (messageControllers) {
@@ -220,7 +272,7 @@ async function inspect(node: HTMLElement): Promise<void> {
         },
         (error) => {
           completedTranslationsByMessage.delete(messageKey)
-          failedMessageKeys.set(messageKey, error)
+          setBoundedMap(failedMessageKeys, messageKey, error)
           const messageControllers = controllers.get(messageKey)
           if (messageControllers) {
             for (const ctrl of messageControllers) {
@@ -238,32 +290,49 @@ async function inspect(node: HTMLElement): Promise<void> {
       )
       if (controller) {
         const messageControllers = controllers.get(messageKey) ?? new Set<TranslationController>()
+        for (const existingCtrl of messageControllers) {
+          if (existingCtrl !== controller && !existingCtrl.isConnected()) {
+            existingCtrl.cancel()
+            messageControllers.delete(existingCtrl)
+          }
+        }
         messageControllers.add(controller)
         controllers.set(messageKey, messageControllers)
+        const existingJob = queuedTranslations.get(messageKey)
+        if (existingJob) {
+          reconcileJobTargets(existingJob)
+        }
+        reconcileOrphanedMirroredControllers(messageKey, messageControllers)
 
-        void persisted.then((response) => {
-          if (!response?.cachedTranslation) return
-          if (message.skipAutoTranslateReason && !manuallyRequestedMessageKeys.has(messageKey))
-            return
-          if (controller.getSourceText() !== message.sourceText) return
-          const currentControllers = controllers.get(messageKey)
-          const isAnyTranslating = currentControllers
-            ? Array.from(currentControllers).some((ctrl) => ctrl.isTranslating?.())
-            : Boolean(controller.isTranslating?.())
-          if (isAnyTranslating) return
-          completedTranslationsByMessage.set(messageKey, response.cachedTranslation)
-          cancelTranslationJobForMessage(messageKey)
-          if (currentControllers) {
-            for (const ctrl of currentControllers) {
-              ctrl.applyTranslation(response.cachedTranslation)
+        if (!options?.ignoreCachedTranslation) {
+          void persisted.then((response) => {
+            if (inspectEpoch !== cacheEpoch) return
+            if (!response?.cachedTranslation) return
+            if (queuedTranslations.get(messageKey)?.forceRefresh) return
+            if (message.skipAutoTranslateReason && !manuallyRequestedMessageKeys.has(messageKey))
+              return
+            if (controller.getSourceText() !== message.sourceText) return
+            const currentControllers = controllers.get(messageKey)
+            const isAnyTranslating = currentControllers
+              ? Array.from(currentControllers).some((ctrl) => ctrl.isTranslating?.())
+              : Boolean(controller.isTranslating?.())
+            if (isAnyTranslating) return
+            setBoundedMap(completedTranslationsByMessage, messageKey, response.cachedTranslation)
+            cancelTranslationJobForMessage(messageKey)
+            if (currentControllers) {
+              for (const ctrl of currentControllers) {
+                ctrl.applyTranslation(response.cachedTranslation)
+              }
+            } else {
+              controller.applyTranslation(response.cachedTranslation)
             }
-          } else {
-            controller.applyTranslation(response.cachedTranslation)
-          }
-          publishQueueStats()
-        })
+            publishQueueStats()
+          })
+        }
 
-        const previousSourceText = controller.getSourceText()
+        const previousSourceText = isNewLifecycle
+          ? controller.getSourceText()
+          : lifecycle.sourceText
         const isSourceTextChanged = previousSourceText !== message.sourceText
 
         if (isSourceTextChanged) {
@@ -277,6 +346,7 @@ async function inspect(node: HTMLElement): Promise<void> {
                 now - lifecycle.lastUpdatedAt <= ACTIVE_STREAM_WINDOW_MS ||
                 message.sourceText.startsWith(previousSourceText)))
 
+          lifecycle.sourceText = message.sourceText
           lifecycle.lastUpdatedAt = now
           lifecycle.wasEdited = Boolean(message.isEdited)
           lifecycle.wasExpanded = Boolean(message.isExpanded)
@@ -301,6 +371,7 @@ async function inspect(node: HTMLElement): Promise<void> {
             // do not mark as "Message edited". Instead, debounce while streaming or enqueue immediately on expansion.
             outdatedMessageKeys.delete(messageKey)
             if (
+              !options?.skipAutoEnqueue &&
               settings.configured &&
               (settings.autoTranslate || manuallyRequestedMessageKeys.has(messageKey))
             ) {
@@ -332,7 +403,7 @@ async function inspect(node: HTMLElement): Promise<void> {
             }
           } else {
             manuallyRequestedMessageKeys.delete(messageKey)
-            outdatedMessageKeys.add(messageKey)
+            addBoundedSet(outdatedMessageKeys, messageKey)
             for (const ctrl of messageControllers) {
               ctrl.markOutdated?.()
             }
@@ -354,7 +425,7 @@ async function inspect(node: HTMLElement): Promise<void> {
           publishQueueStats()
         } else if (message.isStreaming && lifecycle.stabilizationTimer === undefined) {
           // Message mounted while still actively streaming tokens: wait for stabilization before translating.
-          if (settings.configured && settings.autoTranslate) {
+          if (!options?.skipAutoEnqueue && settings.configured && settings.autoTranslate) {
             for (const ctrl of messageControllers) {
               ctrl.markQueued(() => {
                 clearStabilizationTimer(messageKey)
@@ -396,14 +467,18 @@ async function inspect(node: HTMLElement): Promise<void> {
           else if (failedError !== undefined) controller.showRetry?.(failedError)
           else if (stoppedMessageKeys.has(messageKey)) controller.markStopped()
           else if (outdatedMessageKeys.has(messageKey)) controller.markOutdated?.()
-          else if (message.skipAutoTranslateReason)
-            controller.markSkipped(message.skipAutoTranslateReason)
           else if (
+            message.skipAutoTranslateReason &&
+            !manuallyRequestedMessageKeys.has(messageKey)
+          ) {
+            controller.markSkipped(message.skipAutoTranslateReason)
+          } else if (
+            !options?.skipAutoEnqueue &&
             !completedTranslationsByMessage.has(messageKey) &&
             !failedMessageKeys.has(messageKey) &&
             !stoppedMessageKeys.has(messageKey) &&
             !outdatedMessageKeys.has(messageKey) &&
-            !message.skipAutoTranslateReason &&
+            (!message.skipAutoTranslateReason || manuallyRequestedMessageKeys.has(messageKey)) &&
             settings.configured &&
             (settings.autoTranslate || manuallyRequestedMessageKeys.has(messageKey))
           ) {
@@ -439,7 +514,7 @@ function isContextInvalidated(error: unknown): boolean {
 function prioritize(job: QueuedTranslation): void {
   const generation = ++job.requestGeneration
   job.manualPriority = true
-  const [primaryController] = job.targets.keys() as MapIterator<TranslationController>
+  const primaryController = Array.from(job.targets.keys()).find((ctrl) => ctrl.isConnected())
   if (!primaryController) return
 
   if (!job.started) {
@@ -448,20 +523,31 @@ function prioritize(job: QueuedTranslation): void {
     job.started = true
     job.usesBackgroundSlot = false
   }
+  job.activeController = primaryController
+  job.starting = true
+  let urgentResult: Promise<string | undefined>
+  try {
+    urgentResult = primaryController.runUrgent(job.forceRefresh)
+  } finally {
+    job.starting = false
+  }
 
-  void primaryController
-    .runUrgent()
+  void urgentResult
     .then((translation) => {
-      if (translation === undefined || generation !== job.requestGeneration) return
+      if (generation !== job.requestGeneration) return
+      if (translation === undefined) {
+        handleUndefinedJobResult(job, generation)
+        return
+      }
       failedMessageKeys.delete(job.messageId)
       outdatedMessageKeys.delete(job.messageId)
-      completedTranslationsByMessage.set(job.messageId, translation)
+      setBoundedMap(completedTranslationsByMessage, job.messageId, translation)
       for (const controller of job.targets.keys()) {
         if (controller !== primaryController) controller.applyTranslation(translation)
       }
     })
     .finally(() => {
-      if (job.result || generation !== job.requestGeneration) return
+      if (generation !== job.requestGeneration) return
       finishTranslationJob(job)
     })
   publishQueueStats()
@@ -474,7 +560,7 @@ function runAutoTranslationQueue(): void {
     const [job] = autoTranslationQueue.splice(0, 1)
     if (!job) return
 
-    const cached = completedTranslationsByMessage.get(job.messageId)
+    const cached = job.forceRefresh ? undefined : completedTranslationsByMessage.get(job.messageId)
     if (cached !== undefined) {
       for (const controller of job.targets.keys()) {
         controller.applyTranslation(cached)
@@ -483,27 +569,61 @@ function runAutoTranslationQueue(): void {
       continue
     }
 
+    const connectedEntry = Array.from(job.targets.entries()).find(([ctrl]) => ctrl.isConnected())
+    if (!connectedEntry) {
+      finishTranslationJob(job)
+      continue
+    }
+
     job.started = true
     job.usesBackgroundSlot = false
     const generation = job.requestGeneration
-    const [primaryController, run] = job.targets.entries().next().value as [
-      TranslationController,
-      (priority?: boolean) => Promise<string | undefined>,
-    ]
-    job.result = run(job.automaticPriority)
+    const [primaryController, run] = connectedEntry
+    job.activeController = primaryController
+    job.starting = true
+    try {
+      job.result = run(job.automaticPriority)
+    } finally {
+      job.starting = false
+    }
     void job.result
       .then((translation) => {
-        if (translation === undefined || generation !== job.requestGeneration) return
+        if (generation !== job.requestGeneration) return
+        if (translation === undefined) {
+          handleUndefinedJobResult(job, generation)
+          return
+        }
         failedMessageKeys.delete(job.messageId)
         outdatedMessageKeys.delete(job.messageId)
-        completedTranslationsByMessage.set(job.messageId, translation)
+        setBoundedMap(completedTranslationsByMessage, job.messageId, translation)
         for (const controller of job.targets.keys()) {
           if (controller !== primaryController) controller.applyTranslation(translation)
         }
       })
-      .finally(() => finishTranslationJob(job))
+      .finally(() => {
+        if (generation !== job.requestGeneration) return
+        finishTranslationJob(job)
+      })
   }
   publishQueueStats()
+}
+
+function isNonTextMutationNode(node: Node): boolean {
+  if (node instanceof Element) {
+    return Boolean(
+      node.matches(NON_TEXT_MUTATION_ZONE_SELECTOR) ||
+      node.closest(NON_TEXT_MUTATION_ZONE_SELECTOR),
+    )
+  }
+  if (node instanceof Comment) return true
+  return Boolean(node.parentElement?.closest(NON_TEXT_MUTATION_ZONE_SELECTOR))
+}
+
+function hasRelevantMutationNode(nodes: NodeList): boolean {
+  for (let i = 0; i < nodes.length; i += 1) {
+    if (!isNonTextMutationNode(nodes[i]!)) return true
+  }
+  return false
 }
 
 export function startMessageObserver(): MutationObserver {
@@ -511,29 +631,56 @@ export function startMessageObserver(): MutationObserver {
   publishQueueStats()
   void loadSettingsAndInspect()
 
+  const pendingInspectContainers = new Set<HTMLElement>()
+  let inspectFlushScheduled = false
+
+  const flushPendingInspections = () => {
+    inspectFlushScheduled = false
+    if (isObserverTerminated || !isRuntimeAvailable()) {
+      pendingInspectContainers.clear()
+      shutdownObserver()
+      return
+    }
+    const batch = Array.from(pendingInspectContainers)
+    pendingInspectContainers.clear()
+    for (const container of batch) {
+      if (container.isConnected) {
+        void inspect(container)
+      }
+    }
+  }
+
+  const scheduleInspect = (container: HTMLElement | undefined) => {
+    if (!container || pendingInspectContainers.has(container)) return
+    pendingInspectContainers.add(container)
+    if (!inspectFlushScheduled) {
+      inspectFlushScheduled = true
+      queueMicrotask(flushPendingInspections)
+    }
+  }
+
   const observer = new MutationObserver((records) => {
     if (isObserverTerminated || !isRuntimeAvailable()) {
       shutdownObserver()
       return
     }
-    const inspectedContainers = new Set<HTMLElement>()
-
-    const scheduleInspect = (container: HTMLElement | undefined) => {
-      if (!container || inspectedContainers.has(container)) return
-      inspectedContainers.add(container)
-      void inspect(container)
-    }
 
     for (const record of records) {
       if (record.type === "childList" && record.target instanceof HTMLElement) {
         if (!record.target.closest(NON_TEXT_MUTATION_ZONE_SELECTOR)) {
-          const container = isMessageCandidate(record.target)
-            ? record.target
-            : findClosestMessageNode(record.target)
-          scheduleInspect(container)
+          if (
+            hasRelevantMutationNode(record.addedNodes) ||
+            hasRelevantMutationNode(record.removedNodes)
+          ) {
+            const container = isMessageCandidate(record.target)
+              ? record.target
+              : findClosestMessageNode(record.target)
+            scheduleInspect(container)
+          }
         }
       }
-      for (const addedNode of Array.from(record.addedNodes)) {
+      for (let i = 0; i < record.addedNodes.length; i += 1) {
+        const addedNode = record.addedNodes[i]
         if (!(addedNode instanceof HTMLElement)) continue
         if (addedNode.closest(NON_TEXT_MUTATION_ZONE_SELECTOR)) continue
         if (isMessageCandidate(addedNode)) scheduleInspect(addedNode)
@@ -585,7 +732,7 @@ export function startMessageObserver(): MutationObserver {
       autoTranslationQueue.length = 0
       queuedTranslations.clear()
       controllersByRequestId.clear()
-      publishQueueStats()
+      flushQueueStats()
     },
     { once: true },
   )
@@ -608,37 +755,105 @@ export function startMessageObserver(): MutationObserver {
     }
 
     if (request.type === "retranslate-visible") {
-      if (!settings.extensionEnabled) {
-        sendResponse?.({ ok: false, queued: 0 })
-        return
-      }
-      if (request.force) {
-        cancelAllTranslationJobs()
-        autoTranslationQueue.length = 0
-        queuedTranslations.clear()
-        completedTranslationsByMessage.clear()
-        failedMessageKeys.clear()
-        outdatedMessageKeys.clear()
-      }
-      void loadSettingsAndInspect().then(() => {
+      void (async () => {
+        await syncPublicSettings()
+        if (!settings.extensionEnabled || !settings.privacyConsent) {
+          sendResponse?.({ ok: false, queued: 0 })
+          return
+        }
+        if (request.force) {
+          cacheEpoch += 1
+          clearAllStabilizationTimers()
+          cancelAllTranslationJobs()
+          autoTranslationQueue.length = 0
+          queuedTranslations.clear()
+          completedTranslationsByMessage.clear()
+          failedMessageKeys.clear()
+          outdatedMessageKeys.clear()
+        }
+        if (!settings.configured) {
+          if (request.force) {
+            for (const [messageKey, messageControllers] of controllers.entries()) {
+              stoppedMessageKeys.delete(messageKey)
+              for (const controller of messageControllers) {
+                if (!controller.isConnected()) {
+                  controller.cancel()
+                  messageControllers.delete(controller)
+                  continue
+                }
+                controller.reset()
+              }
+              if (messageControllers.size === 0) controllers.delete(messageKey)
+            }
+          }
+          publishQueueStats()
+          sendResponse?.({ ok: false, queued: 0 })
+          return
+        }
+
         let queued = 0
-        for (const node of findMessageNodes()) {
+        // Batch-read layout visibility for all candidate nodes before mutating DOM in inspect().
+        const nodeVisibility = findMessageNodes().map((node) => ({
+          node,
+          isVisible: node.getBoundingClientRect().height > 0,
+        }))
+        for (const { node, isVisible } of nodeVisibility) {
+          if (!isVisible) {
+            if (request.force) {
+              await inspect(node, { skipAutoEnqueue: true, ignoreCachedTranslation: true })
+              const hiddenMessage = extractMessage(node)
+              if (hiddenMessage) {
+                const hiddenKey = resolveMessageKey(hiddenMessage)
+                stoppedMessageKeys.delete(hiddenKey)
+                const hiddenControllers = controllers.get(hiddenKey)
+                if (hiddenControllers) {
+                  for (const ctrl of hiddenControllers) {
+                    if (!ctrl.isConnected()) {
+                      ctrl.cancel()
+                      hiddenControllers.delete(ctrl)
+                      continue
+                    }
+                    if (
+                      hiddenMessage.skipAutoTranslateReason &&
+                      !manuallyRequestedMessageKeys.has(hiddenKey)
+                    ) {
+                      ctrl.markSkipped(hiddenMessage.skipAutoTranslateReason)
+                    } else {
+                      ctrl.reset()
+                    }
+                  }
+                  if (hiddenControllers.size === 0) controllers.delete(hiddenKey)
+                }
+              }
+            }
+            continue
+          }
+          await inspect(node, {
+            skipAutoEnqueue: true,
+            ignoreCachedTranslation: Boolean(request.force),
+          })
           const message = extractMessage(node)
-          if (!message || !node.getBoundingClientRect().height) continue
+          if (!message) continue
           const messageKey = resolveMessageKey(message)
           stoppedMessageKeys.delete(messageKey)
           const messageControllers = controllers.get(messageKey)
           if (!messageControllers) continue
           for (const controller of messageControllers) {
             if (!controller.isConnected()) {
+              controller.cancel()
               messageControllers.delete(controller)
               continue
             }
-            if (message.skipAutoTranslateReason) {
+            if (message.skipAutoTranslateReason && !manuallyRequestedMessageKeys.has(messageKey)) {
               controller.markSkipped(message.skipAutoTranslateReason)
               continue
             }
-            if (!settings.autoTranslate && !controller.isTranslated?.()) {
+            if (
+              !settings.autoTranslate &&
+              !manuallyRequestedMessageKeys.has(messageKey) &&
+              !controller.isTranslated?.()
+            ) {
+              if (request.force) controller.reset()
               continue
             }
             enqueueTranslation(
@@ -647,6 +862,7 @@ export function startMessageObserver(): MutationObserver {
               controller.retranslate,
               message,
               isInThreadPanel(node),
+              true,
             )
             queued += 1
           }
@@ -655,6 +871,8 @@ export function startMessageObserver(): MutationObserver {
         publishQueueStats()
         runAutoTranslationQueue()
         sendResponse?.({ ok: queued > 0, queued })
+      })().catch(() => {
+        sendResponse?.({ ok: false, queued: 0 })
       })
       return true
     }
@@ -662,7 +880,8 @@ export function startMessageObserver(): MutationObserver {
     if (request.type === "terminate-slack-translations") {
       clearAllStabilizationTimers()
       for (const job of autoTranslationQueue) {
-        stoppedMessageKeys.add(job.messageId)
+        job.requestGeneration += 1
+        addBoundedSet(stoppedMessageKeys, job.messageId)
         queuedTranslations.delete(job.messageId)
         for (const controller of job.targets.keys()) {
           controller.cancel()
@@ -680,8 +899,12 @@ export function startMessageObserver(): MutationObserver {
           (ctrl) => ctrl.isQueued?.() || (ctrl.isTranslating?.() && !ctrl.isApiStarted?.()),
         )
         if (!isWaiting) continue
-        stoppedMessageKeys.add(messageKey)
-        queuedTranslations.delete(messageKey)
+        const existingJob = queuedTranslations.get(messageKey)
+        if (existingJob) {
+          existingJob.requestGeneration += 1
+          queuedTranslations.delete(messageKey)
+        }
+        addBoundedSet(stoppedMessageKeys, messageKey)
         for (const ctrl of messageControllers) {
           ctrl.cancel()
           ctrl.markStopped()
@@ -704,6 +927,7 @@ export function startMessageObserver(): MutationObserver {
       if (request.enabled) {
         void loadSettingsAndInspect()
       } else {
+        cacheEpoch += 1
         clearAllStabilizationTimers()
         cancelAllTranslationJobs()
         autoTranslationQueue.length = 0
@@ -716,7 +940,9 @@ export function startMessageObserver(): MutationObserver {
         controllers.clear()
         completedTranslationsByMessage.clear()
         failedMessageKeys.clear()
+        stoppedMessageKeys.clear()
         outdatedMessageKeys.clear()
+        manuallyRequestedMessageKeys.clear()
         messageLifecycleByKey.clear()
         publishQueueStats()
       }
@@ -733,7 +959,35 @@ function getMessageKey(message: RawSlackMessage): string {
   return normalizeSlackMessageId(message.timestamp ?? message.messageId)
 }
 
-function resolveMessageKey(message: RawSlackMessage): string {
+function recordRecentMessageAlias(
+  aliasKey: string,
+  entry: {
+    messageKey: string
+    authorMemberId?: string
+    timestamp: number
+    lastSeenAt: number
+  },
+  now: number,
+): void {
+  if (recentMessageAliases.has(aliasKey)) {
+    recentMessageAliases.delete(aliasKey)
+  }
+  recentMessageAliases.set(aliasKey, entry)
+  if (recentMessageAliases.size > MAX_RECENT_MESSAGE_ALIASES) {
+    for (const [key, value] of recentMessageAliases) {
+      if (now - value.lastSeenAt > MESSAGE_ALIAS_WINDOW_MS) {
+        recentMessageAliases.delete(key)
+      }
+    }
+    while (recentMessageAliases.size > MAX_RECENT_MESSAGE_ALIASES) {
+      const oldestKey = recentMessageAliases.keys().next().value
+      if (oldestKey === undefined) break
+      recentMessageAliases.delete(oldestKey)
+    }
+  }
+}
+
+export function resolveMessageKey(message: RawSlackMessage): string {
   const messageKey = getMessageKey(message)
   // Slack's optimistic and confirmed DOM versions can disagree about author
   // metadata. For newly sent messages, source text is the stable bridge. The
@@ -772,17 +1026,20 @@ function resolveMessageKey(message: RawSlackMessage): string {
   }
 
   if (!Number.isFinite(timestamp)) {
-    recentMessageAliases.set(aliasKey, { messageKey, authorMemberId, timestamp, lastSeenAt: now })
+    recordRecentMessageAlias(
+      aliasKey,
+      { messageKey, authorMemberId, timestamp, lastSeenAt: now },
+      now,
+    )
     return messageKey
   }
   if (!isRecentTimestamp(timestamp)) return messageKey
 
-  recentMessageAliases.set(aliasKey, { messageKey, authorMemberId, timestamp, lastSeenAt: now })
-  if (recentMessageAliases.size > 500) {
-    for (const [key, value] of recentMessageAliases) {
-      if (now - value.lastSeenAt > MESSAGE_ALIAS_WINDOW_MS) recentMessageAliases.delete(key)
-    }
-  }
+  recordRecentMessageAlias(
+    aliasKey,
+    { messageKey, authorMemberId, timestamp, lastSeenAt: now },
+    now,
+  )
   return messageKey
 }
 
@@ -792,16 +1049,26 @@ function enqueueTranslation(
   run: (priority?: boolean) => Promise<string | undefined>,
   message: RawSlackMessage,
   threadPanelPriority: boolean,
+  forceRefresh = false,
 ): void {
-  if (message.skipAutoTranslateReason) {
+  if (message.skipAutoTranslateReason && !manuallyRequestedMessageKeys.has(messageId)) {
     controller.markSkipped(message.skipAutoTranslateReason)
     return
   }
 
   const existing = queuedTranslations.get(messageId)
-  if (existing) {
-    if (existing.targets.has(controller)) return
+  if (existing && forceRefresh && !existing.forceRefresh && existing.started) {
+    cancelTranslationJobForMessage(messageId)
+  } else if (existing) {
+    if (existing.targets.has(controller)) {
+      if (forceRefresh && !existing.started) {
+        existing.targets.set(controller, run)
+        existing.forceRefresh = true
+      }
+      return
+    }
     existing.targets.set(controller, run)
+    existing.forceRefresh ||= forceRefresh
     existing.threadPanelPriority ||= threadPanelPriority
     existing.recentPriority ||= isRecentMessage(message)
     existing.timestamp = Math.max(existing.timestamp, getMessageTimestamp(message))
@@ -812,6 +1079,7 @@ function enqueueTranslation(
       controller.markPrioritized(
         Boolean(startedController?.isUrgent?.() || existing.manualPriority),
         Boolean(startedController?.isApiStarted?.() || existing.manualPriority),
+        existing.forceRefresh,
       )
       void existing.result?.then((translation) => {
         if (translation !== undefined) controller.applyTranslation(translation)
@@ -826,6 +1094,7 @@ function enqueueTranslation(
     messageId,
     targets: new Map([[controller, run]]),
     started: false,
+    forceRefresh,
     usesBackgroundSlot: false,
     manualPriority: false,
     threadPanelPriority,
@@ -844,7 +1113,7 @@ function enqueueTranslation(
 }
 
 function finishTranslationJob(job: QueuedTranslation): void {
-  if (queuedTranslations.get(job.messageId) !== job) return
+  if (queuedTranslations.get(job.messageId) !== job || !job.started) return
   queuedTranslations.delete(job.messageId)
   publishQueueStats()
   runAutoTranslationQueue()
@@ -904,26 +1173,105 @@ function scheduleReconcile(): void {
   }, 100)
 }
 
+function handleUndefinedJobResult(job: QueuedTranslation, generation: number): void {
+  if (
+    isObserverTerminated ||
+    failedMessageKeys.has(job.messageId) ||
+    stoppedMessageKeys.has(job.messageId)
+  ) {
+    return
+  }
+  if (!reconcileJobTargets(job) || generation !== job.requestGeneration) {
+    return
+  }
+  for (const controller of job.targets.keys()) {
+    if (controller.isTranslating?.()) {
+      controller.reset()
+    }
+  }
+}
+
+function reconcileJobTargets(job: QueuedTranslation): boolean {
+  for (const controller of job.targets.keys()) {
+    if (!controller.isConnected()) {
+      controller.cancel()
+      job.targets.delete(controller)
+    }
+  }
+  if (job.targets.size === 0) {
+    job.requestGeneration += 1
+    const queueIndex = autoTranslationQueue.indexOf(job)
+    if (queueIndex >= 0) autoTranslationQueue.splice(queueIndex, 1)
+    if (queuedTranslations.get(job.messageId) === job) {
+      queuedTranslations.delete(job.messageId)
+    }
+    return false
+  }
+  if (job.started && job.activeController && !job.targets.has(job.activeController)) {
+    job.activeController = undefined
+    job.result = undefined
+    job.started = false
+    job.requestGeneration += 1
+    if (job.manualPriority) {
+      prioritize(job)
+    } else {
+      if (!autoTranslationQueue.includes(job)) {
+        autoTranslationQueue.push(job)
+        sortAutoTranslationQueue()
+      }
+      for (const ctrl of job.targets.keys()) {
+        ctrl.markQueued(() => prioritize(job))
+      }
+      scheduleQueueRun()
+    }
+  }
+  return true
+}
+
+function reconcileOrphanedMirroredControllers(
+  messageKey: string,
+  messageControllers: Set<TranslationController>,
+): void {
+  if (queuedTranslations.has(messageKey)) return
+  const connected = Array.from(messageControllers).filter((ctrl) => ctrl.isConnected())
+  const hasTranslating = connected.some((ctrl) => ctrl.isTranslating?.())
+  if (!hasTranslating) return
+  const hasOwner = connected.some((ctrl) => ctrl.isOwningTranslation?.())
+  if (hasOwner) return
+
+  const completedTranslation = completedTranslationsByMessage.get(messageKey)
+  const failedError = failedMessageKeys.get(messageKey)
+  for (const ctrl of connected) {
+    if (!ctrl.isTranslating?.()) continue
+    if (completedTranslation !== undefined) ctrl.applyTranslation(completedTranslation)
+    else if (failedError !== undefined) ctrl.showRetry?.(failedError)
+    else if (stoppedMessageKeys.has(messageKey)) ctrl.markStopped()
+    else if (outdatedMessageKeys.has(messageKey)) ctrl.markOutdated?.()
+    else ctrl.reset()
+  }
+}
+
 function reconcileDisconnectedJobs(): void {
   for (const [messageKey, messageControllers] of controllers.entries()) {
-    const hasConnectedController = Array.from(messageControllers).some((ctrl) => ctrl.isConnected())
-    if (hasConnectedController) continue
     for (const controller of messageControllers) {
-      controller.cancel()
+      if (!controller.isConnected()) {
+        controller.cancel()
+        messageControllers.delete(controller)
+      }
     }
-    controllers.delete(messageKey)
+    if (messageControllers.size === 0) {
+      controllers.delete(messageKey)
+    }
   }
 
   for (const job of [...queuedTranslations.values()]) {
-    const hasConnectedTarget = Array.from(job.targets.keys()).some((ctrl) => ctrl.isConnected())
-    if (hasConnectedTarget) continue
-    for (const controller of job.targets.keys()) {
-      controller.cancel()
-    }
-    const queueIndex = autoTranslationQueue.indexOf(job)
-    if (queueIndex >= 0) autoTranslationQueue.splice(queueIndex, 1)
-    queuedTranslations.delete(job.messageId)
+    reconcileJobTargets(job)
   }
+
+  for (const [messageKey, messageControllers] of controllers.entries()) {
+    reconcileOrphanedMirroredControllers(messageKey, messageControllers)
+  }
+
   publishQueueStats()
 }
 
@@ -942,6 +1290,8 @@ function cancelTranslationJobForMessage(
 
   const job = queuedTranslations.get(messageId)
   if (!job) return
+
+  job.requestGeneration += 1
 
   for (const controller of job.targets.keys()) {
     if (controller !== excludeController) {
@@ -967,7 +1317,18 @@ function cancelAllTranslationJobs(): void {
   }
 }
 
+let queueStatsScheduled = false
+
 function publishQueueStats(): void {
+  if (queueStatsScheduled) return
+  queueStatsScheduled = true
+  queueMicrotask(() => {
+    queueStatsScheduled = false
+    flushQueueStats()
+  })
+}
+
+function flushQueueStats(): void {
   let waiting = 0
   let active = 0
   const countedMessages = new Set<string>()
@@ -1013,12 +1374,16 @@ function publishQueueStats(): void {
   })
 }
 
+async function syncPublicSettings(): Promise<void> {
+  const response = await sendMessageSafely<PublicSettings>({ type: "get-public-settings" })
+  if (response) settings = response
+  setTranslationLanguage(settings.targetLanguage)
+  applyTranslationVisibility(settings.showTranslations)
+}
+
 async function loadSettingsAndInspect(): Promise<void> {
   try {
-    const response = await sendMessageSafely<PublicSettings>({ type: "get-public-settings" })
-    if (response) settings = response
-    setTranslationLanguage(settings.targetLanguage)
-    applyTranslationVisibility(settings.showTranslations)
+    await syncPublicSettings()
     if (!settings.extensionEnabled || !settings.privacyConsent) return
     for (const node of findMessageNodes()) void inspect(node)
   } catch (error) {

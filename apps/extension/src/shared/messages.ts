@@ -29,6 +29,10 @@ export type ClearTranslationCacheRequest = {
   type: "clear-translation-cache"
 }
 
+export type ClearContextDataRequest = {
+  type: "clear-context-data"
+}
+
 export type ObserveMessageRequest = {
   type: "observe-message"
   message: RawSlackMessage
@@ -90,6 +94,7 @@ export type ExtensionRequest =
   | CancelTranslationRequest
   | GetPublicSettingsRequest
   | ClearTranslationCacheRequest
+  | ClearContextDataRequest
   | ObserveMessageRequest
   | GetThreadContextRequest
   | QuickTranslateRequest
