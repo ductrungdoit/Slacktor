@@ -1,8 +1,14 @@
-import { SAME_LANGUAGE_SENTINEL } from "../background/translation-service"
 import { DEFAULT_SETTINGS_TARGET_LANGUAGE, getLanguageCode } from "../shared/languages"
 import type { TranslateResponse } from "../shared/messages"
+import {
+  applyInlineFormattingHtml,
+  collapseListBlankLines,
+  createMarkdownListBuilder,
+  escapeHtml,
+  LIST_LINE_REGEX,
+} from "../shared/slack-format"
 import { SLACKTOR_COLORS } from "../shared/theme"
-import type { RawSlackMessage } from "../shared/types"
+import { type RawSlackMessage, SAME_LANGUAGE_SENTINEL } from "../shared/types"
 import { lucideIcon } from "./lucide-icons"
 import { stripMediaAndFileLinks, TRANSLATION_ANCHOR_ATTACHMENTS_SELECTOR } from "./slack-adapter"
 
@@ -47,6 +53,7 @@ export type TranslationController = {
   markApiStarted: () => void
   retranslate: (priority?: boolean) => Promise<string | undefined>
   applyTranslation: (translation: string) => void
+  reset: () => void
   markStopped: () => void
   markSkipped: (reason: string) => void
   markSameLanguage: () => void
@@ -58,6 +65,7 @@ export type TranslationController = {
   markOutdated?: () => void
   isQueued?: () => boolean
   isTranslating?: () => boolean
+  isOwningTranslation?: () => boolean
   isUrgent?: () => boolean
   isApiStarted?: () => boolean
   showRetry?: (error: string) => void
@@ -75,6 +83,22 @@ let translationLanguageCode = getLanguageCode(DEFAULT_SETTINGS_TARGET_LANGUAGE)
 function applyHostLanguage(host: HTMLElement): void {
   if (translationLanguageCode) host.lang = translationLanguageCode
   else host.removeAttribute("lang")
+}
+
+function announceStatus(message: string): void {
+  if (typeof document === "undefined" || !document.body) return
+  let region = document.querySelector<HTMLElement>("[data-slacktor-live-region]")
+  if (!region) {
+    region = document.createElement("div")
+    region.setAttribute("data-slacktor-live-region", "")
+    region.setAttribute("aria-live", "polite")
+    region.setAttribute("aria-atomic", "true")
+    region.className = "notranslate"
+    region.style.cssText =
+      "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;"
+    document.body.append(region)
+  }
+  region.textContent = region.textContent === message ? `${message}\u00A0` : message
 }
 
 /** Sets the language of rendered translations, including those already on the page. */
@@ -126,34 +150,36 @@ export function renderPlaceholder(
   onTranslationError?: (error: string) => void,
   onTranslationEnd?: (requestId?: string) => void,
 ): TranslationController | undefined {
-  harvestEmojis(messageNode)
   ensureSlacktorStyles()
+  const existingController = nodeControllers.get(messageNode)
   const existingHost = messageNode.querySelector<HTMLElement>(`[${ROOT_ATTRIBUTE}]`)
-  if (messageNode.hasAttribute(RENDERED_ATTRIBUTE) && existingHost?.isConnected) {
-    const existingController = nodeControllers.get(messageNode)
-    if (
-      existingController &&
-      (!existingHost.dataset.sourceMessageId ||
-        existingHost.dataset.sourceMessageId === message.messageId)
-    ) {
-      mountHost(anchor, existingHost)
-      existingController.setCallbacks?.(
-        {
-          onTranslationComplete,
-          onTranslationStart,
-          onTranslationError,
-          onTranslationEnd,
-        },
-        waitForPersist,
-      )
-      return existingController
-    }
-    existingController?.cancel()
+  const canReuseExisting =
+    messageNode.hasAttribute(RENDERED_ATTRIBUTE) &&
+    Boolean(existingHost?.isConnected) &&
+    Boolean(existingController) &&
+    (!existingHost?.dataset.sourceMessageId ||
+      existingHost.dataset.sourceMessageId === message.messageId)
+  if (!canReuseExisting || existingController?.getSourceText() !== message.sourceText) {
+    harvestEmojis(messageNode)
+  }
+  if (canReuseExisting && existingController && existingHost) {
+    mountHost(anchor, existingHost)
+    existingController.setCallbacks?.(
+      {
+        onTranslationComplete,
+        onTranslationStart,
+        onTranslationError,
+        onTranslationEnd,
+      },
+      waitForPersist,
+    )
+    return existingController
   }
   // Slack can replace only the message body when actions such as Save for later
   // update its state. Remove the stale marker so the translation UI can recover.
   messageNode.removeAttribute(RENDERED_ATTRIBUTE)
   existingHost?.remove()
+  existingController?.cancel()
 
   const host = document.createElement("div")
   host.setAttribute(ROOT_ATTRIBUTE, "")
@@ -189,6 +215,7 @@ export function renderPlaceholder(
   let currentMessage = message
   let currentWaitForPersist = waitForPersist
   let latestTranslationText = ""
+  let sameLanguage = false
   let translating = false
   let urgentTranslating = false
   let apiStarted = false
@@ -203,6 +230,7 @@ export function renderPlaceholder(
   let currentOnTranslationStart = onTranslationStart
   let currentOnTranslationError = onTranslationError
   let currentOnTranslationEnd = onTranslationEnd
+  let renderedStateKey = "idle"
 
   const retranslateButton = createRetranslateButton(() => void translate(true, false, false, true))
   const copyButton = createCopyButton(() => latestTranslationText || result.innerText.trim())
@@ -213,6 +241,9 @@ export function renderPlaceholder(
   )
 
   const showSpinner = (showLightning = false, urgent = false) => {
+    const nextStateKey = `spinner:${showLightning ? "1" : "0"}:${urgent ? "1" : "0"}`
+    if (renderedStateKey === nextStateKey) return
+    renderedStateKey = nextStateKey
     host.setAttribute("data-stringify-ignore", "true")
     result.setAttribute("data-stringify-ignore", "true")
     translation.style.borderLeft = `2px solid ${urgent ? SLACKTOR_COLORS.urgent : SLACKTOR_COLORS.primary}`
@@ -222,13 +253,16 @@ export function renderPlaceholder(
     translation.style.gap = "6px"
     button.style.display = showLightning ? "inline-flex" : "none"
     button.disabled = !showLightning
+    result.style.color = ""
+    result.style.fontSize = ""
+    result.style.fontStyle = ""
+    result.style.opacity = ""
     result.style.display = "inline-flex"
     result.style.alignItems = "center"
     result.style.marginLeft = "0"
     if (showLightning) {
       setLightningIcon(button)
-      button.title = "Translate now"
-      button.setAttribute("aria-label", "Translate now")
+      setButtonLabel(button, "Translate now")
     } else {
       hideInstantTooltip()
     }
@@ -240,6 +274,11 @@ export function renderPlaceholder(
     mirroredTranslating = false
     mirroredUrgent = false
     mirroredApiStarted = false
+    sameLanguage = true
+    latestTranslationText = ""
+    prioritize = undefined
+    if (renderedStateKey === "same-language") return
+    renderedStateKey = "same-language"
     host.setAttribute("data-stringify-ignore", "true")
     result.setAttribute("data-stringify-ignore", "true")
     translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
@@ -247,13 +286,11 @@ export function renderPlaceholder(
     translation.style.display = "flex"
     translation.style.alignItems = "center"
     translation.style.gap = "6px"
-    prioritize = undefined
     actions.style.display = "none"
     button.style.display = "inline-flex"
     button.disabled = false
     setRetranslateIcon(button)
-    button.title = "Translate message manually"
-    button.setAttribute("aria-label", "Translate message manually")
+    setButtonLabel(button, "Translate message manually")
     result.style.color = ""
     result.style.display = "inline-flex"
     result.style.alignItems = "center"
@@ -264,6 +301,94 @@ export function renderPlaceholder(
     result.textContent = "Already in target language"
   }
 
+  const cancel = () => {
+    const cancelledRequestId = activeRequestId
+    prioritize = undefined
+    requestGeneration += 1
+    translating = false
+    urgentTranslating = false
+    apiStarted = false
+    mirroredTranslating = false
+    mirroredUrgent = false
+    mirroredApiStarted = false
+    if (activeRequestId) {
+      if (typeof chrome.runtime?.sendMessage === "function") {
+        void Promise.resolve(
+          chrome.runtime.sendMessage({ type: "cancel-translation", requestId: activeRequestId }),
+        ).catch(() => undefined)
+      }
+      activeRequestId = undefined
+    }
+    if (cancelledRequestId) {
+      currentOnTranslationEnd?.(cancelledRequestId)
+    }
+  }
+
+  const reset = () => {
+    if (translating || activeRequestId) {
+      cancel()
+    }
+    mirroredTranslating = false
+    mirroredUrgent = false
+    mirroredApiStarted = false
+    sameLanguage = false
+    latestTranslationText = ""
+    currentForceRefresh = false
+    prioritize = undefined
+    if (renderedStateKey === "idle") return
+    renderedStateKey = "idle"
+    host.setAttribute("data-stringify-ignore", "true")
+    result.setAttribute("data-stringify-ignore", "true")
+    translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
+    translation.style.padding = "3px 7px"
+    translation.style.display = "flex"
+    translation.style.alignItems = "center"
+    translation.style.gap = "6px"
+    actions.style.display = "none"
+    button.disabled = false
+    button.style.display = "inline-flex"
+    setPlayIcon(button)
+    setButtonLabel(button, "Translate message")
+    result.style.color = ""
+    result.style.display = "inline-flex"
+    result.style.alignItems = "center"
+    result.style.marginLeft = "0"
+    result.style.fontSize = ""
+    result.style.fontStyle = ""
+    result.style.opacity = ""
+    result.textContent = "Slacktor"
+  }
+
+  const markStopped = () => {
+    mirroredTranslating = false
+    mirroredUrgent = false
+    mirroredApiStarted = false
+    sameLanguage = false
+    prioritize = undefined
+    latestTranslationText = ""
+    if (renderedStateKey === "stopped") return
+    renderedStateKey = "stopped"
+    host.setAttribute("data-stringify-ignore", "true")
+    result.setAttribute("data-stringify-ignore", "true")
+    translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
+    translation.style.display = "flex"
+    translation.style.alignItems = "center"
+    translation.style.gap = "6px"
+    actions.style.display = "none"
+    result.style.color = ""
+    result.style.display = "inline-flex"
+    result.style.alignItems = "center"
+    result.style.marginLeft = "0"
+    result.style.fontSize = ""
+    result.style.fontStyle = ""
+    result.style.opacity = ""
+    result.textContent = "Translation stopped."
+    button.disabled = false
+    button.style.display = "inline-flex"
+    setRetranslateIcon(button)
+    setButtonLabel(button, "Retranslate message")
+  }
+
   const applyTranslation = (text: string) => {
     mirroredTranslating = false
     mirroredUrgent = false
@@ -272,13 +397,18 @@ export function renderPlaceholder(
       markSameLanguage()
       return
     }
+    sameLanguage = false
+    prioritize = undefined
+    latestTranslationText = text
+    const nextStateKey = `translated:${text}`
+    if (renderedStateKey === nextStateKey) return
+    renderedStateKey = nextStateKey
     // Restore the border-left bar (may have been cleared by markSameLanguage)
     translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
     translation.style.padding = "3px 7px"
     translation.style.display = "block"
     translation.style.alignItems = ""
     translation.style.gap = ""
-    prioritize = undefined
     button.style.display = "none"
     result.style.color = ""
     result.style.marginLeft = "0"
@@ -286,7 +416,6 @@ export function renderPlaceholder(
     result.style.fontStyle = ""
     result.style.opacity = ""
     result.style.alignItems = ""
-    latestTranslationText = text
     if (text) {
       host.removeAttribute("data-stringify-ignore")
       result.removeAttribute("data-stringify-ignore")
@@ -310,8 +439,8 @@ export function renderPlaceholder(
     priority = false,
     manual = false,
   ): Promise<string | undefined> => {
-    if (translating || mirroredTranslating) {
-      if (!urgent || apiStarted || mirroredApiStarted) return undefined
+    if (translating) {
+      if (!urgent || apiStarted) return undefined
     }
     translating = true
     urgentTranslating = urgent
@@ -323,14 +452,15 @@ export function renderPlaceholder(
     prioritize = undefined
     if (forceRefresh) {
       latestTranslationText = ""
+      sameLanguage = false
     }
     if (activeRequestId) {
       const previousRequestId = activeRequestId
       activeRequestId = undefined
       if (typeof chrome.runtime?.sendMessage === "function") {
-        void chrome.runtime
-          .sendMessage({ type: "cancel-translation", requestId: previousRequestId })
-          .catch(() => undefined)
+        void Promise.resolve(
+          chrome.runtime.sendMessage({ type: "cancel-translation", requestId: previousRequestId }),
+        ).catch(() => undefined)
       }
       currentOnTranslationEnd?.(previousRequestId)
     }
@@ -339,6 +469,9 @@ export function renderPlaceholder(
     const requestId = crypto.randomUUID()
     activeRequestId = requestId
     showSpinner(!urgent, urgent)
+    if (manual) {
+      announceStatus("Translating message")
+    }
     currentOnTranslationStart?.(forceRefresh, urgent, manual, requestId)
 
     try {
@@ -359,14 +492,27 @@ export function renderPlaceholder(
       activeRequestId = undefined
 
       if (!response?.ok) {
-        if (response?.cancelled) return undefined
+        if (response?.cancelled) {
+          reset()
+          return undefined
+        }
         const errorMsg = response?.error ?? "Translation failed."
         showRetry(errorMsg)
+        if (manual) {
+          announceStatus(`Translation failed: ${errorMsg}`)
+        }
         currentOnTranslationError?.(errorMsg)
         return undefined
       }
 
       applyTranslation(response.translation)
+      if (manual) {
+        announceStatus(
+          response.translation === SAME_LANGUAGE_SENTINEL
+            ? "Message is already in target language"
+            : "Translation updated",
+        )
+      }
       currentOnTranslationComplete?.(response.translation)
       return response.translation
     } catch (error: unknown) {
@@ -380,9 +526,18 @@ export function renderPlaceholder(
         if (!isContextInvalidated(error) && !isAbortError(error)) {
           const errorMsg = "Translation failed."
           showRetry(errorMsg)
+          if (manual) {
+            announceStatus(`Translation failed: ${errorMsg}`)
+          }
           currentOnTranslationError?.(errorMsg)
         } else if (isContextInvalidated(error)) {
-          showRetry("Extension reloaded. Please refresh Slack (F5).")
+          const msg = "Extension reloaded. Please refresh Slack (F5)."
+          showRetry(msg)
+          if (manual) {
+            announceStatus(msg)
+          }
+        } else if (isAbortError(error)) {
+          reset()
         }
       }
       return undefined
@@ -401,7 +556,12 @@ export function renderPlaceholder(
     mirroredTranslating = false
     mirroredUrgent = false
     mirroredApiStarted = false
+    sameLanguage = false
     prioritize = undefined
+    latestTranslationText = ""
+    const nextStateKey = `retry:${error}`
+    if (renderedStateKey === nextStateKey) return
+    renderedStateKey = nextStateKey
     host.setAttribute("data-stringify-ignore", "true")
     result.setAttribute("data-stringify-ignore", "true")
     translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.destructive}`
@@ -409,6 +569,7 @@ export function renderPlaceholder(
     translation.style.alignItems = "center"
     translation.style.gap = "6px"
     actions.style.display = "none"
+    result.style.color = ""
     result.style.display = "inline-flex"
     result.style.alignItems = "center"
     result.style.marginLeft = "0"
@@ -419,14 +580,13 @@ export function renderPlaceholder(
     button.disabled = false
     button.style.display = "inline-flex"
     setRetranslateIcon(button)
-    button.title = "Retry translation"
-    button.setAttribute("aria-label", "Retry translation")
-    latestTranslationText = ""
+    setButtonLabel(button, "Retry translation")
   }
 
   button.addEventListener("click", (event) => {
     event.stopPropagation()
     if (prioritize) {
+      announceStatus("Prioritizing translation")
       prioritize()
       return
     }
@@ -465,22 +625,28 @@ export function renderPlaceholder(
       mirroredTranslating = false
       mirroredUrgent = false
       mirroredApiStarted = false
+      sameLanguage = false
+      prioritize = onPrioritize
+      if (renderedStateKey === "queued") return
+      renderedStateKey = "queued"
       host.setAttribute("data-stringify-ignore", "true")
       result.setAttribute("data-stringify-ignore", "true")
       translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
       translation.style.display = "flex"
       translation.style.alignItems = "center"
       translation.style.gap = "6px"
-      prioritize = onPrioritize
       actions.style.display = "none"
       button.style.display = "inline-flex"
       button.disabled = false
+      result.style.color = ""
       result.style.display = "inline-flex"
       result.style.alignItems = "center"
       result.style.marginLeft = "0"
+      result.style.fontSize = ""
+      result.style.fontStyle = ""
+      result.style.opacity = ""
       setLightningIcon(button)
-      button.title = "Translate next"
-      button.setAttribute("aria-label", "Translate next")
+      setButtonLabel(button, "Translate next")
       result.textContent = "Translation queued"
     },
     markPrioritized(urgent = false, hasApiStarted = false, forceRefresh = false) {
@@ -501,47 +667,32 @@ export function renderPlaceholder(
       if (mirroredTranslating) mirroredApiStarted = true
       showSpinner(false, urgentTranslating || mirroredUrgent)
     },
-    retranslate: (priority = false) => translate(true, false, priority, true),
+    retranslate: (priority = false) => translate(true, false, priority, false),
     applyTranslation,
-    markStopped() {
-      mirroredTranslating = false
-      mirroredUrgent = false
-      mirroredApiStarted = false
-      host.setAttribute("data-stringify-ignore", "true")
-      result.setAttribute("data-stringify-ignore", "true")
-      translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
-      translation.style.display = "flex"
-      translation.style.alignItems = "center"
-      translation.style.gap = "6px"
-      prioritize = undefined
-      actions.style.display = "none"
-      result.style.display = "inline-flex"
-      result.style.alignItems = "center"
-      result.style.marginLeft = "0"
-      result.textContent = "Translation stopped."
-      button.disabled = false
-      button.style.display = "inline-flex"
-      setRetranslateIcon(button)
-      button.title = "Retranslate message"
-      button.setAttribute("aria-label", "Retranslate message")
-    },
+    reset,
+    markStopped,
     markSkipped(reason: string) {
       mirroredTranslating = false
       mirroredUrgent = false
       mirroredApiStarted = false
+      sameLanguage = false
+      prioritize = undefined
+      latestTranslationText = ""
+      const nextStateKey = `skipped:${reason}`
+      if (renderedStateKey === nextStateKey) return
+      renderedStateKey = nextStateKey
       host.setAttribute("data-stringify-ignore", "true")
       result.setAttribute("data-stringify-ignore", "true")
       translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
       translation.style.display = "flex"
       translation.style.alignItems = "center"
       translation.style.gap = "6px"
-      prioritize = undefined
       actions.style.display = "none"
       button.style.display = "inline-flex"
       button.disabled = false
       setRetranslateIcon(button)
-      button.title = "Translate message manually"
-      button.setAttribute("aria-label", "Translate message manually")
+      setButtonLabel(button, "Translate message manually")
+      result.style.color = ""
       result.style.display = "inline-flex"
       result.style.alignItems = "center"
       result.style.marginLeft = "0"
@@ -549,33 +700,11 @@ export function renderPlaceholder(
       result.style.fontStyle = "italic"
       result.style.opacity = "0.75"
       result.textContent = reason
-      latestTranslationText = ""
     },
     markSameLanguage,
-    isConnected: () => messageNode.isConnected,
-    isTranslated: () => Boolean(latestTranslationText),
-    cancel() {
-      const cancelledRequestId = activeRequestId
-      prioritize = undefined
-      requestGeneration += 1
-      translating = false
-      urgentTranslating = false
-      apiStarted = false
-      mirroredTranslating = false
-      mirroredUrgent = false
-      mirroredApiStarted = false
-      if (activeRequestId) {
-        if (typeof chrome.runtime?.sendMessage === "function") {
-          void chrome.runtime
-            .sendMessage({ type: "cancel-translation", requestId: activeRequestId })
-            .catch(() => undefined)
-        }
-        activeRequestId = undefined
-      }
-      if (cancelledRequestId) {
-        currentOnTranslationEnd?.(cancelledRequestId)
-      }
-    },
+    isConnected: () => host.isConnected && messageNode.isConnected,
+    isTranslated: () => Boolean(latestTranslationText) || sameLanguage,
+    cancel,
     getSourceText: () => currentMessage.sourceText,
     updateMessage(updatedMessage: RawSlackMessage, nextWaitForPersist?: PersistWaiter) {
       currentMessage = updatedMessage
@@ -586,6 +715,11 @@ export function renderPlaceholder(
       mirroredTranslating = false
       mirroredUrgent = false
       mirroredApiStarted = false
+      sameLanguage = false
+      prioritize = undefined
+      latestTranslationText = ""
+      if (renderedStateKey === "outdated") return
+      renderedStateKey = "outdated"
       host.setAttribute("data-stringify-ignore", "true")
       result.setAttribute("data-stringify-ignore", "true")
       translation.style.borderLeft = `2px solid ${SLACKTOR_COLORS.primary}`
@@ -593,13 +727,11 @@ export function renderPlaceholder(
       translation.style.display = "flex"
       translation.style.alignItems = "center"
       translation.style.gap = "6px"
-      prioritize = undefined
       actions.style.display = "none"
       button.style.display = "inline-flex"
       button.disabled = false
       setRetranslateIcon(button)
-      button.title = "Retranslate message"
-      button.setAttribute("aria-label", "Retranslate message")
+      setButtonLabel(button, "Retranslate message")
       result.style.color = ""
       result.style.display = "inline-flex"
       result.style.alignItems = "center"
@@ -608,10 +740,10 @@ export function renderPlaceholder(
       result.style.fontStyle = "italic"
       result.style.opacity = "0.75"
       result.textContent = "Message edited"
-      latestTranslationText = ""
     },
     isQueued: () => Boolean(prioritize),
     isTranslating: () => translating || mirroredTranslating,
+    isOwningTranslation: () => translating,
     isUrgent: () => (translating && urgentTranslating) || (mirroredTranslating && mirroredUrgent),
     isApiStarted: () => (translating && apiStarted) || (mirroredTranslating && mirroredApiStarted),
     showRetry,
@@ -673,8 +805,14 @@ function ensureSlacktorStyles(): void {
   const style = document.createElement("style")
   style.id = "slacktor-shared-styles"
   style.textContent = `@keyframes slacktor-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  [data-slacktor-translation] svg { animation: none !important; }
+}
 .slacktor-translation__content {
   line-height: 1.45;
+}
+.slacktor-translation__content .slacktor-list + .c-mrkdwn__br {
+  margin-top: -4px;
 }
 .slacktor-translation__content .c-mrkdwn__quote:before,
 .slacktor-translation__content .c-mrkdwn__quote:after,
@@ -692,6 +830,7 @@ function setSpinnerIcon(container: HTMLElement, urgent = false): void {
 }
 
 let activeTooltipEl: HTMLDivElement | null = null
+let activeTooltipTarget: HTMLElement | null = null
 
 function showInstantTooltip(target: HTMLElement, text: string): void {
   hideInstantTooltip()
@@ -721,6 +860,7 @@ function showInstantTooltip(target: HTMLElement, text: string): void {
 
   document.body.appendChild(tooltip)
   activeTooltipEl = tooltip
+  activeTooltipTarget = target
 
   const rect = target.getBoundingClientRect()
   const tooltipRect = tooltip.getBoundingClientRect()
@@ -747,7 +887,17 @@ function showInstantTooltip(target: HTMLElement, text: string): void {
   })
 }
 
+function restoreButtonTitle(target: HTMLElement | null): void {
+  if (!target) return
+  if (!target.hasAttribute("title") && target.dataset.slacktorTitle !== undefined) {
+    target.setAttribute("title", target.dataset.slacktorTitle)
+  }
+  delete target.dataset.slacktorTitle
+}
+
 function hideInstantTooltip(): void {
+  restoreButtonTitle(activeTooltipTarget)
+  activeTooltipTarget = null
   if (activeTooltipEl) {
     activeTooltipEl.remove()
     activeTooltipEl = null
@@ -757,21 +907,46 @@ function hideInstantTooltip(): void {
 if (typeof window !== "undefined") {
   window.addEventListener("scroll", hideInstantTooltip, { capture: true, passive: true })
 }
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && activeTooltipEl) {
+      hideInstantTooltip()
+    }
+  })
+}
+
+function setButtonLabel(button: HTMLButtonElement, title: string, ariaLabel = title): void {
+  button.setAttribute("aria-label", ariaLabel)
+  if (button.dataset.slacktorTitle !== undefined) {
+    button.dataset.slacktorTitle = title
+    button.removeAttribute("title")
+    if (button.matches(":hover") || document.activeElement === button) {
+      showInstantTooltip(button, title)
+    }
+  } else {
+    button.title = title
+  }
+}
 
 function attachInstantTooltip(button: HTMLElement, getTooltipText: () => string): void {
-  button.addEventListener("mouseenter", () => {
+  const show = () => {
     if (button.hasAttribute("title")) {
       button.dataset.slacktorTitle = button.getAttribute("title") || ""
       button.removeAttribute("title")
     }
     showInstantTooltip(button, getTooltipText())
-  })
-  button.addEventListener("mouseleave", () => {
-    if (button.dataset.slacktorTitle !== undefined) {
-      button.setAttribute("title", button.dataset.slacktorTitle)
+  }
+  const hide = () => {
+    restoreButtonTitle(button)
+    if (activeTooltipTarget === button) {
+      activeTooltipTarget = null
     }
     hideInstantTooltip()
-  })
+  }
+  button.addEventListener("mouseenter", show)
+  button.addEventListener("mouseleave", hide)
+  button.addEventListener("focusin", show)
+  button.addEventListener("focusout", hide)
 }
 
 function fallbackCopy(text: string): void {
@@ -804,6 +979,8 @@ function createRetranslateButton(onTranslate: () => void): HTMLButtonElement {
     `color:${SLACKTOR_COLORS.primary}`,
     "cursor:pointer",
     "display:none",
+    "align-items:center",
+    "justify-content:center",
     "font:inherit",
     "padding:2px",
     "vertical-align:middle",
@@ -840,6 +1017,8 @@ function createCopyButton(getText: () => string): HTMLButtonElement {
     `color:${SLACKTOR_COLORS.primary}`,
     "cursor:pointer",
     "display:none",
+    "align-items:center",
+    "justify-content:center",
     "font:inherit",
     "padding:2px",
     "vertical-align:middle",
@@ -871,17 +1050,15 @@ function createCopyButton(getText: () => string): HTMLButtonElement {
     const doCopy = () => {
       isCopied = true
       setCheckIcon(button)
-      button.setAttribute("aria-label", "Copied!")
-      showInstantTooltip(button, "Copied!")
+      setButtonLabel(button, "Copied!")
+      announceStatus("Translation copied")
 
       if (resetTimeout) clearTimeout(resetTimeout)
       resetTimeout = setTimeout(() => {
         isCopied = false
         setCopyIcon(button)
-        button.setAttribute("aria-label", "Copy translation")
-        if (button.matches(":hover")) {
-          showInstantTooltip(button, "Copy translation")
-        } else {
+        setButtonLabel(button, "Copy translation")
+        if (!button.matches(":hover")) {
           hideInstantTooltip()
         }
       }, 1500)
@@ -940,15 +1117,6 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError"
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;")
-}
-
 // Same stroke-style "Link" glyph as lucide-react's <Link />.
 const LINK_ICON_SVG = lucideIcon("Link", {
   style: "height:12px;width:12px;display:inline-block;",
@@ -962,21 +1130,55 @@ function createLinkPill(label: string): string {
   return `<span class="c-link_pill" style="background:rgba(29,155,209,0.1);color:var(--p-color-accent, ${SLACKTOR_COLORS.slackLink});padding:1px 5px;border-radius:3px;font-weight:500;text-decoration:none;display:inline-flex;align-items:baseline;line-height:1.35;margin:1px 0;vertical-align:baseline;cursor:default;user-select:text;"><span style="display:inline-flex;align-items:center;height:1.35em;margin-right:3px;flex-shrink:0;">${LINK_ICON_SVG}</span>${label}</span>`
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function extractEscapedFileNameFromUrl(escapedUrl: string): string {
+  const path = escapedUrl.replace(/&amp;/g, "&").split("?")[0].split("#")[0]
+  const rawName = safeDecodeURIComponent(path.split("/").pop() || "file")
+  return escapeHtml(rawName)
+}
+
+function isSafeEmojiUrl(src: string): boolean {
+  try {
+    return new URL(src).protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 // Lucide-style Paperclip icon for files/attachments
 const FILE_ICON_SVG = lucideIcon("Paperclip", {
   style: "height:12px;width:12px;display:inline-block;",
 })
 
-function createFilePill(fileName: string): string {
-  const cleanName = escapeHtml(fileName)
-  return `<span class="c-file_pill" style="background:rgba(128,128,128,0.12);color:var(--p-color-accent, ${SLACKTOR_COLORS.slackLink});padding:1px 5px;border-radius:3px;font-weight:500;text-decoration:none;display:inline-flex;align-items:baseline;line-height:1.35;margin:1px 0;vertical-align:baseline;cursor:default;user-select:text;max-width:100%;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:baseline;"><span style="display:inline-flex;align-items:center;height:1.35em;margin-right:4px;flex-shrink:0;">${FILE_ICON_SVG}</span>${cleanName}</span></span>`
+function createFilePill(escapedFileName: string): string {
+  return `<span class="c-file_pill" style="background:rgba(128,128,128,0.12);color:var(--p-color-accent, ${SLACKTOR_COLORS.slackLink});padding:1px 5px;border-radius:3px;font-weight:500;text-decoration:none;display:inline-flex;align-items:baseline;line-height:1.35;margin:1px 0;vertical-align:baseline;cursor:default;user-select:text;max-width:100%;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:baseline;"><span style="display:inline-flex;align-items:center;height:1.35em;margin-right:4px;flex-shrink:0;">${FILE_ICON_SVG}</span>${escapedFileName}</span></span>`
 }
 
 function createChannelBadge(channel: string): string {
   return `<span class="c-channel_name" style="background:rgba(29,155,209,0.08);color:var(--p-color-accent, ${SLACKTOR_COLORS.slackLink});padding:1px 4px;border-radius:3px;font-weight:500;text-decoration:none;display:inline-block;line-height:1.35;margin:1px 1px;vertical-align:baseline;cursor:default;user-select:text;">${channel}</span>`
 }
 
+const MAX_KNOWN_EMOJI_URLS = 500
 const knownEmojiUrls = new Map<string, string>()
+
+function rememberEmojiUrl(key: string, src: string): void {
+  if (knownEmojiUrls.has(key)) {
+    knownEmojiUrls.delete(key)
+  } else if (knownEmojiUrls.size >= MAX_KNOWN_EMOJI_URLS) {
+    const oldestKey = knownEmojiUrls.keys().next().value
+    if (oldestKey !== undefined) {
+      knownEmojiUrls.delete(oldestKey)
+    }
+  }
+  knownEmojiUrls.set(key, src)
+}
 
 export function harvestEmojis(root: ParentNode = document): void {
   try {
@@ -985,12 +1187,12 @@ export function harvestEmojis(root: ParentNode = document): void {
     )
     for (const img of Array.from(images)) {
       const code = img.getAttribute("alt") || img.dataset.stringifyEmoji
-      const src = img.getAttribute("src")
-      if (code && src && !src.includes("/files-pri/")) {
+      const src = img.getAttribute("src")?.trim()
+      if (code && src && isSafeEmojiUrl(src) && !src.includes("/files-pri/")) {
         const normalized = code.startsWith(":") && code.endsWith(":") ? code : `:${code}:`
         const cleanName = normalized.slice(1, -1)
-        knownEmojiUrls.set(normalized, src)
-        knownEmojiUrls.set(cleanName, src)
+        rememberEmojiUrl(normalized, src)
+        rememberEmojiUrl(cleanName, src)
       }
     }
   } catch {
@@ -1001,122 +1203,80 @@ export function harvestEmojis(root: ParentNode = document): void {
 function parseMarkdownLists(text: string): string {
   const lines = text.split("\n")
   const result: string[] = []
-  let inList = false
-  const listStack: Array<{ type: "ul" | "ol"; indent: number; marker: string }> = []
-
-  const listLineRegex = /^([ \t]*)(?:([-*+•])|(\d+[.)]))[ \t]+(.*)$/
-  let currentListHtml = ""
 
   const getBulletStyle = (depth: number, isOrdered: boolean): string => {
-    if (isOrdered) {
-      const types = ["decimal", "lower-alpha", "lower-roman"]
-      return types[Math.min(depth, types.length - 1)]
-    }
-    const types = ["disc", "circle", "square"]
+    const types = isOrdered
+      ? ["decimal", "lower-alpha", "lower-roman"]
+      : ["disc", "circle", "square"]
     return types[Math.min(depth, types.length - 1)]
   }
 
+  const builder = createMarkdownListBuilder({
+    treatMarkerChangeAtRootAsNested: true,
+    openList: (type, depth, startNum) => {
+      const isOrdered = type === "ol"
+      const startAttr = isOrdered && startNum && startNum > 1 ? ` start="${startNum}"` : ""
+      const listStyle = getBulletStyle(depth, isOrdered)
+      const listClass = `slacktor-list ${isOrdered ? "slacktor-list--ordered" : "slacktor-list--bullet"}${depth > 0 ? " slacktor-list--nested" : ""}`
+      const paddingLeft = depth === 0 ? 22 : 18
+      const margin = depth > 0 ? "2px 0" : "4px 0"
+      return `<${type}${startAttr} class="${listClass}" data-indent="${depth}" style="white-space:normal;padding-left:${paddingLeft}px;margin:${margin};list-style-type:${listStyle} !important;list-style-position:outside;">`
+    },
+    openItem: (depth, startNum) => {
+      const valueAttr = startNum ? ` value="${startNum}"` : ""
+      return `<li${valueAttr} data-stringify-indent="${depth}" style="margin:2px 0;white-space:normal;">`
+    },
+  })
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
-    const match = line.match(listLineRegex)
+    const match = line.match(LIST_LINE_REGEX)
 
     if (match) {
-      const indentStr = match[1]
-      const rawIndent = indentStr.replace(/\t/g, "  ").length
+      const rawIndent = match[1].replace(/\t/g, "  ").length
       const isOrdered = Boolean(match[3])
       const marker = isOrdered ? "ordered" : (match[2] ?? "-")
-      const type = isOrdered ? "ol" : "ul"
-      const content = match[4]
       const startNum = isOrdered ? Number.parseInt(match[3], 10) : undefined
-      const startAttr = isOrdered && startNum && startNum > 1 ? ` start="${startNum}"` : ""
-      const valueAttr = isOrdered && startNum ? ` value="${startNum}"` : ""
+      builder.pushItem({
+        indent: rawIndent,
+        type: isOrdered ? "ol" : "ul",
+        marker,
+        startNum,
+        contentHtml: match[4],
+      })
+      continue
+    }
 
-      if (!inList) {
-        inList = true
-        listStack.push({ type, indent: rawIndent, marker })
-        const depth = listStack.length - 1
-        const listStyle = getBulletStyle(depth, isOrdered)
-        currentListHtml = `<${type}${startAttr} class="slacktor-list ${isOrdered ? "slacktor-list--ordered" : "slacktor-list--bullet"}" data-indent="${depth}" style="white-space:normal;padding-left:${depth > 0 ? 18 : 22}px;margin:${depth > 0 ? "2px 0" : "4px 0"};list-style-type:${listStyle} !important;list-style-position:outside;"><li${valueAttr} data-stringify-indent="${depth}" style="margin:2px 0;white-space:normal;">${content}`
-      } else {
-        const rootList = listStack[0]
-        const indent =
-          !isOrdered &&
-          rootList.type === "ul" &&
-          rawIndent === rootList.indent &&
-          marker !== rootList.marker
-            ? rootList.indent + 2
-            : rawIndent
-        const current = listStack[listStack.length - 1]
-        if (indent > current.indent) {
-          listStack.push({ type, indent, marker })
-          const depth = listStack.length - 1
-          const listStyle = getBulletStyle(depth, isOrdered)
-          currentListHtml += `<${type}${startAttr} class="slacktor-list ${isOrdered ? "slacktor-list--ordered" : "slacktor-list--bullet"} slacktor-list--nested" data-indent="${depth}" style="white-space:normal;padding-left:18px;margin:2px 0;list-style-type:${listStyle} !important;list-style-position:outside;"><li${valueAttr} data-stringify-indent="${depth}" style="margin:2px 0;white-space:normal;">${content}`
-        } else if (indent < current.indent) {
-          let closing = ""
-          while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) {
-            const popped = listStack.pop()
-            if (popped) closing += `</li></${popped.type}>`
-          }
-          const depth = listStack.length - 1
-          currentListHtml += `${closing}</li><li${valueAttr} data-stringify-indent="${depth}" style="margin:2px 0;white-space:normal;">${content}`
-        } else {
-          const depth = listStack.length - 1
-          currentListHtml += `</li><li${valueAttr} data-stringify-indent="${depth}" style="margin:2px 0;white-space:normal;">${content}`
-        }
-      }
-    } else {
-      if (inList) {
-        if (line.trim() === "") {
-          let nextIdx = i + 1
-          while (nextIdx < lines.length && lines[nextIdx].trim() === "") {
-            nextIdx += 1
-          }
-          if (nextIdx < lines.length && listLineRegex.test(lines[nextIdx])) {
-            continue
-          }
-        }
-        let closing = ""
-        while (listStack.length > 0) {
-          const popped = listStack.pop()
-          if (popped) closing += `</li></${popped.type}>`
-        }
-        currentListHtml += closing
-        result.push(currentListHtml)
-        currentListHtml = ""
-        inList = false
-        if (line.trim() === "") {
-          continue
-        }
-      }
+    if (builder.isOpen()) {
       if (line.trim() === "") {
         let nextIdx = i + 1
         while (nextIdx < lines.length && lines[nextIdx].trim() === "") {
           nextIdx += 1
         }
-        if (nextIdx < lines.length && listLineRegex.test(lines[nextIdx])) {
-          continue
-        }
-        if (
-          result.length > 0 &&
-          (result[result.length - 1].endsWith("</ul>") ||
-            result[result.length - 1].endsWith("</ol>"))
-        ) {
+        if (nextIdx < lines.length && LIST_LINE_REGEX.test(lines[nextIdx])) {
           continue
         }
       }
-      result.push(line)
+      result.push(builder.close())
     }
+
+    if (line.trim() === "") {
+      let nextIdx = i + 1
+      while (nextIdx < lines.length && lines[nextIdx].trim() === "") {
+        nextIdx += 1
+      }
+      if (nextIdx < lines.length && LIST_LINE_REGEX.test(lines[nextIdx])) {
+        continue
+      }
+      if (result.length > 0 && result[result.length - 1].trim() === "") {
+        continue
+      }
+    }
+    result.push(line)
   }
 
-  if (inList) {
-    let closing = ""
-    while (listStack.length > 0) {
-      const popped = listStack.pop()
-      if (popped) closing += `</li></${popped.type}>`
-    }
-    currentListHtml += closing
-    result.push(currentListHtml)
+  if (builder.isOpen()) {
+    result.push(builder.close())
   }
 
   return result.join("\n")
@@ -1130,14 +1290,7 @@ export function formatTranslationHtml(text: string): string {
   processed = stripMediaAndFileLinks(processed)
 
   // Collapse redundant blank lines between consecutive list items
-  let prev = ""
-  while (prev !== processed) {
-    prev = processed
-    processed = processed.replace(
-      /((?:^|\r?\n)[ \t]*(?:[-*+•]|\d+[.)])[^\r\n]*)\r?\n\r?\n+(?=[ \t]*(?:[-*+•]|\d+[.)])[ \t]+)/g,
-      "$1\n",
-    )
-  }
+  processed = collapseListBlankLines(processed)
 
   const tokens: string[] = []
   const createToken = (html: string): string => {
@@ -1217,11 +1370,10 @@ export function formatTranslationHtml(text: string): string {
     /\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(((?:https?:\/\/|mailto:|slack:\/\/)[^\s)<>"]+)\)/g,
     (_match, label: string, url: string) => {
       if (url === "slack://file" || url.includes(".slack.com/files/")) {
-        let fileName = label
-        if (fileName.startsWith("http://") || fileName.startsWith("https://")) {
-          const path = fileName.split("?")[0].split("#")[0]
-          fileName = decodeURIComponent(path.split("/").pop() || "file")
-        }
+        const fileName =
+          label.startsWith("http://") || label.startsWith("https://")
+            ? extractEscapedFileNameFromUrl(label)
+            : label
         return createToken(createFilePill(fileName))
       }
       if (
@@ -1251,11 +1403,10 @@ export function formatTranslationHtml(text: string): string {
     /&lt;((?:https?:\/\/|mailto:|slack:\/\/)[^\s|]+)\|([^&]+)&gt;/g,
     (_match, url: string, label: string) => {
       if (url === "slack://file" || url.includes(".slack.com/files/")) {
-        let fileName = label
-        if (fileName.startsWith("http://") || fileName.startsWith("https://")) {
-          const path = fileName.split("?")[0].split("#")[0]
-          fileName = decodeURIComponent(path.split("/").pop() || "file")
-        }
+        const fileName =
+          label.startsWith("http://") || label.startsWith("https://")
+            ? extractEscapedFileNameFromUrl(label)
+            : label
         return createToken(createFilePill(fileName))
       }
       if (
@@ -1294,8 +1445,7 @@ export function formatTranslationHtml(text: string): string {
     /(^|[\s(])(https?:\/\/[^\s)<>"'`]+)/g,
     (_match, prefix: string, url: string) => {
       if (url.includes(".slack.com/files/")) {
-        const path = url.split("?")[0].split("#")[0]
-        const fileName = decodeURIComponent(path.split("/").pop() || "file")
+        const fileName = extractEscapedFileNameFromUrl(url)
         const token = createToken(createFilePill(fileName))
         return `${prefix}${token}`
       }
@@ -1342,18 +1492,22 @@ export function formatTranslationHtml(text: string): string {
   })
 
   // 11. Emojis: :emoji_name: or :emoji_name::skin-tone-X:
+  let scannedDocumentForEmojis = false
   processed = processed.replace(
     /(?<!\d):([a-zA-Z0-9_+-]+(?:::skin-tone-[1-6])?):(?!\d)/g,
     (fullMatch, emojiName: string) => {
       const normalizedCode = `:${emojiName}:`
       let src = knownEmojiUrls.get(normalizedCode) || knownEmojiUrls.get(emojiName)
-      if (!src && typeof document !== "undefined") {
+      if (!src && !scannedDocumentForEmojis && typeof document !== "undefined") {
+        scannedDocumentForEmojis = true
         harvestEmojis(document)
         src = knownEmojiUrls.get(normalizedCode) || knownEmojiUrls.get(emojiName)
       }
-      if (src) {
+      if (src && isSafeEmojiUrl(src)) {
+        const safeSrc = escapeHtml(src)
+        const safeCode = escapeHtml(normalizedCode)
         return createToken(
-          `<span class="c-emoji c-emoji__medium c-emoji--inline" style="display:inline-block;vertical-align:middle;line-height:1;"><img src="${src}" alt="${normalizedCode}" title="${normalizedCode}" style="width:20px;height:20px;vertical-align:-3px;object-fit:contain;display:inline-block;" /></span>`,
+          `<span class="c-emoji c-emoji__medium c-emoji--inline" style="display:inline-block;vertical-align:middle;line-height:1;"><img src="${safeSrc}" alt="${safeCode}" title="${safeCode}" style="width:20px;height:20px;vertical-align:-3px;object-fit:contain;display:inline-block;" /></span>`,
         )
       }
 
@@ -1361,23 +1515,8 @@ export function formatTranslationHtml(text: string): string {
     },
   )
 
-  // 12. Bold: *text* or **text**
-  processed = processed.replace(
-    /(?:\*\*([^*\n]+)\*\*|\*([^*\n]+)\*)/g,
-    (_match, g1?: string, g2?: string) => {
-      return `<strong>${g1 || g2}</strong>`
-    },
-  )
-
-  // 13. Italic: _text_
-  processed = processed.replace(/_([^_\n]+)_/g, (_match, italic: string) => {
-    return `<em>${italic}</em>`
-  })
-
-  // 14. Strikethrough: ~text~
-  processed = processed.replace(/~([^~\n]+)~/g, (_match, strike: string) => {
-    return `<del>${strike}</del>`
-  })
+  // 12-14. Inline bold, strikethrough, italic (via shared core)
+  processed = applyInlineFormattingHtml(processed, { strikeTag: "del" })
 
   // 15. Lists: parse markdown lists into native Slack ul/ol/li structure with multi-level nesting
   processed = parseMarkdownLists(processed)
@@ -1388,8 +1527,15 @@ export function formatTranslationHtml(text: string): string {
     (_match, prefix: string, hashes: string, headingText: string) => {
       const level = hashes.length
       const fontSize = level === 1 ? "16px" : level === 2 ? "15px" : "14px"
-      return `${prefix}<div class="p-rich_text_header" style="font-size:${fontSize};font-weight:700;line-height:1.35;margin:4px 0 2px;">${headingText.trim()}</div>`
+      return `${prefix}<div class="p-rich_text_header" style="font-size:${fontSize};font-weight:700;line-height:1.35;margin:4px 0 2px;">${hashes} ${headingText.trim()}</div>`
     },
+  )
+
+  // 15c. Horizontal dividers (---) from Block Kit rich_text_divider / <hr>
+  processed = processed.replace(
+    /(^|\r?\n)[ \t]*-{3,}[ \t]*(?=\r?\n|$)/g,
+    (_match, prefix: string) =>
+      `${prefix}<div role="separator" data-stringify-type="divider" class="p-rich_text_divider" style="border:0;border-top:1px solid ${SLACKTOR_COLORS.border};background:transparent;height:0;margin:8px 0;display:block;"></div>`,
   )
 
   // 16. Blockquotes: group consecutive lines starting with &gt; or &gt;&gt;
@@ -1532,25 +1678,40 @@ export function formatTranslationHtml(text: string): string {
     },
   )
 
-  // 17. Restore all tokens in one pass
+  // 17. Restore escaped quotes (e.g. \> or \>> from plain text at line start)
+  // and strip trailing edited badges BEFORE unmasking code block tokens so
+  // literal backslashes or "(edited)" inside code blocks are never corrupted.
+  processed = processed.replace(/\\((?:&gt;[ \t\u00A0]*)+)/g, "$1")
+  processed = processed.replace(/(?:^|\s*)\((?:edited|đã chỉnh sửa|編集済み)\)\s*$/gi, "").trim()
+
+  // 18. Restore all tokens in one pass
   processed = processed.replace(/\uE000(\d+)\uE001/g, (_match, index: string) => {
     return tokens[Number.parseInt(index, 10)] ?? ""
   })
 
-  // 18. Restore escaped quotes (e.g. \> or \>> from plain text at line start)
-  processed = processed.replace(/\\((?:&gt;[ \t\u00A0]*)+)/g, "$1")
-
-  // Strip any trailing edited badges that may have persisted
-  processed = processed.replace(/(?:^|\s*)\((?:edited|đã chỉnh sửa|編集済み)\)\s*$/gi, "").trim()
-
-  // Remove redundant newlines adjacent to block elements (lists, cards, blockquotes, pre).
+  // Remove single structural newlines adjacent to block elements (lists, cards, blockquotes, pre).
   // Because these are display: block elements, they already establish their own line breaks;
-  // in white-space: pre-wrap, any trailing or leading newline creates an extra visible blank line.
+  // in white-space: pre-wrap, a single trailing or leading newline would create an extra blank line.
+  // Any remaining newline adjacent to a block element, or any double newline (\n\n) between text lines,
+  // represents an intentional paragraph break and is rendered with Slack's native 8px .c-mrkdwn__br span.
+  const paragraphBreakHtml =
+    '<span aria-label="&nbsp;" class="c-mrkdwn__br" data-stringify-type="paragraph-break" style="display:block;height:8px;"></span>'
   processed = processed
-    .replace(/(<\/(?:ul|ol|blockquote|pre|div)>|<hr[^>]*>)[ \t]*\n+/g, "$1")
-    .replace(/\n+[ \t]*(<(?:ul|ol|blockquote|pre|div\b|hr\b))/g, "$1")
+    .replace(/[ \t]*\r?\n+(<div role="separator"[^>]*><\/div>)/g, "$1")
+    .replace(/(<div role="separator"[^>]*><\/div>)[ \t]*\r?\n+/g, "$1")
+    .replace(/(<\/(?:ul|ol|blockquote|pre|div)>|<hr[^>]*>)[ \t]*\r?\n/g, "$1")
+    .replace(/\r?\n[ \t]*(<(?:ul|ol|blockquote|pre|div\b|hr\b))/g, "$1")
     .replace(
-      /(?<=\r?\n)[ \t\u00A0]+(?=<span class="(?:c-link_pill|c-file_pill|c-member_slug|c-channel_name)")/g,
+      /(<pre\b[\s\S]*?<\/pre>)|(<\/(?:ul|ol|blockquote|pre|div)>|<hr[^>]*>)[ \t]*\r?\n+|\r?\n+[ \t]*(<(?:ul|ol|blockquote|pre|div\b|hr\b))|\r?\n\r?\n+/g,
+      (match, preBlock?: string, closingBlock?: string, openingBlock?: string) => {
+        if (preBlock) return preBlock
+        if (closingBlock) return `${closingBlock}${paragraphBreakHtml}`
+        if (openingBlock) return `${paragraphBreakHtml}${openingBlock}`
+        return paragraphBreakHtml
+      },
+    )
+    .replace(
+      /(?<=\r?\n|<span[^>]*class="c-mrkdwn__br"[^>]*><\/span>)[ \t\u00A0]+(?=<span class="(?:c-link_pill|c-file_pill|c-member_slug|c-channel_name)")/g,
       "",
     )
     .trim()

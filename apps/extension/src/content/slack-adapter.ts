@@ -1,4 +1,17 @@
+import {
+  collapseListBlankLines,
+  PLAIN_TEXT_BULLET_LINE_REGEX,
+  SLACK_FORMAT_MARKERS,
+  wrapCodeFence,
+  wrapInlineCode,
+  wrapInlineFormat,
+} from "../shared/slack-format"
 import type { AuthorIdentity, RawSlackMessage } from "../shared/types"
+import {
+  getElementInlineFormatFlags,
+  getSlackListIndentLevel,
+  isOrderedListItem,
+} from "./slack-format-dom"
 
 // Slack does not publish stable DOM contracts. Keep all observed selectors here
 // so Milestone 1 changes remain isolated from the observer and renderer.
@@ -72,7 +85,6 @@ const CLASS_EXPAND_BUTTON = "c-rich_text_expand_button"
 const CLASS_MESSAGE_KIT_FILE = "c-message_kit__file"
 const CLASS_MESSAGE_KIT_REACTION_BAR = "c-message_kit__reaction_bar"
 const CLASS_MESSAGE_KIT_BLOCKS = "c-message_kit__blocks"
-const CLASS_MRKDWN_PRE = "c-mrkdwn__pre"
 const CLASS_MRKDWN_QUOTE = "c-mrkdwn__quote"
 const CLASS_LIST = "p-rich_text_list"
 const CLASS_CHECK_ICON = "p-rich_text_list__check_icon"
@@ -290,15 +302,39 @@ const THREAD_PANEL_ROUTE_REGEX = /\/thread\/[^/]+-(\d{10}\.\d{6})/
 // System Messages & Subtypes
 // ============================================================================
 const SYSTEM_SELECTOR = [
+  "[data-message-type='system']",
+  "[data-subtype='channel_join']",
+  "[data-subtype='channel_leave']",
+  "[data-subtype='channel_topic']",
+  "[data-subtype='channel_purpose']",
+  "[data-subtype='channel_name']",
+  "[data-subtype='group_join']",
+  "[data-subtype='group_leave']",
   "[data-qa='channel_join']",
   "[data-qa='channel_leave']",
+  "[data-qa='message_system']",
   DATE_DIVIDER_SELECTOR,
   "[data-qa='notification']",
   ".c-message__body--automated",
+  ".c-message_kit__message--automated",
   ".c-message_kit__tombstone",
   ".c-message_kit__tombstone__text",
+  ".c-message_kit__gutter__right--system",
   "[class*='systemMessage__']",
 ].join(", ")
+
+const SYSTEM_SUBTYPES = new Set([
+  "channel_archive",
+  "channel_join",
+  "channel_leave",
+  "channel_name",
+  "channel_purpose",
+  "channel_topic",
+  "group_join",
+  "group_leave",
+  "me_message",
+  "tombstone",
+])
 
 export function findMessageNodes(root: ParentNode = document): HTMLElement[] {
   // Slack's real message containers exist independently in the channel and
@@ -339,6 +375,7 @@ export function extractMessage(node: HTMLElement): RawSlackMessage | undefined {
   const conversationId = findConversationId(node)
   const threadRootTs =
     node.dataset.threadTs ??
+    node.dataset.threadRootTs ??
     extractThreadRootFromPermalink(node) ??
     extractThreadRootFromCurrentPage(messageId)
   const clusterScopeKey =
@@ -359,9 +396,10 @@ export function extractMessage(node: HTMLElement): RawSlackMessage | undefined {
 
   return {
     workspaceId:
-      typeof window !== "undefined"
+      node.dataset.workspaceId ??
+      (typeof window !== "undefined"
         ? window.location.pathname.match(WORKSPACE_CLIENT_ROUTE_REGEX)?.[1]
-        : undefined,
+        : undefined),
     conversationId,
     threadRootTs,
     messageId,
@@ -623,17 +661,6 @@ const LINE_BREAK_ELEMENTS = new Set([
   "UL",
 ])
 
-function wrapInline(text: string, marker: string): string {
-  const match = text.match(/^(\s*)([\s\S]*?)(\s*)$/)
-  const leading = match?.[1] ?? ""
-  const content = match?.[2] ?? ""
-  const trailing = match?.[3] ?? ""
-  if (!content) return text
-  return `${leading}${marker}${content}${marker}${trailing}`
-}
-
-const PLAIN_TEXT_BULLET_LINE_REGEX = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+\S/
-
 function hasPrecedingPlainBulletLine(node: HTMLElement): boolean {
   let listEl = node.closest<HTMLElement>(`ul, ol, .${CLASS_LIST}`)
   if (!listEl) return false
@@ -662,33 +689,10 @@ function hasPrecedingPlainBulletLine(node: HTMLElement): boolean {
   return Boolean(lastLine && PLAIN_TEXT_BULLET_LINE_REGEX.test(lastLine))
 }
 
-function resolveBaseListIndentLevel(node: HTMLElement): number {
-  if (node.dataset.stringifyIndent !== undefined) {
-    const val = Number.parseInt(node.dataset.stringifyIndent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  if (node.dataset.indent !== undefined) {
-    const val = Number.parseInt(node.dataset.indent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  const parent = node.parentElement
-  if (parent?.dataset.indent !== undefined) {
-    const val = Number.parseInt(parent.dataset.indent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  let depth = 0
-  let curr = node.parentElement
-  while (curr && !curr.classList.contains(CLASS_MESSAGE_KIT_BLOCKS) && curr !== document.body) {
-    if (curr.tagName === "UL" || curr.tagName === "OL" || curr.classList.contains(CLASS_LIST)) {
-      depth += 1
-    }
-    curr = curr.parentElement
-  }
-  return Math.max(0, depth - 1)
-}
-
 function getListIndentLevel(node: HTMLElement): number {
-  const baseIndent = resolveBaseListIndentLevel(node)
+  const baseIndent = getSlackListIndentLevel(node, (element) =>
+    element.classList.contains(CLASS_MESSAGE_KIT_BLOCKS),
+  )
   return hasPrecedingPlainBulletLine(node) ? baseIndent + 1 : baseIndent
 }
 
@@ -700,19 +704,15 @@ function getListItemPrefix(node: HTMLElement): string {
     return `${indentSpaces}${node.dataset.stringifyPrefix.trimStart()}`
   }
   const parent = node.parentElement
-  if (!parent) return `${indentSpaces}- `
-  const isOrdered =
-    parent.tagName === "OL" ||
-    parent.dataset.stringifyType === "ordered" ||
-    parent.dataset.stringifyType === "ordered-list"
-  if (isOrdered) {
+  if (!parent) return `${indentSpaces}${SLACK_FORMAT_MARKERS.bullet} `
+  if (isOrderedListItem(node)) {
     const siblings = Array.from(parent.children).filter((child) => child.tagName === "LI")
     const index = siblings.indexOf(node)
     const start = Number.parseInt(parent.getAttribute("start") ?? "1", 10)
     const num = (index >= 0 ? index : 0) + (Number.isNaN(start) ? 1 : start)
     return `${indentSpaces}${num}. `
   }
-  return `${indentSpaces}- `
+  return `${indentSpaces}${SLACK_FORMAT_MARKERS.bullet} `
 }
 
 function escapeLeadingPlainQuotes(text: string): string {
@@ -754,11 +754,13 @@ function extractStructuredText(root: HTMLElement): string {
     }
 
     if (
-      node.tagName === "BR" ||
       node.classList.contains(CLASS_MRKDWN_BR) ||
-      node.dataset.stringifyType === STRINGIFY_PARAGRAPH_BREAK ||
-      node.dataset.stringifyType === STRINGIFY_LINE_BREAK
+      node.dataset.stringifyType === STRINGIFY_PARAGRAPH_BREAK
     ) {
+      return "\n\n"
+    }
+
+    if (node.tagName === "BR" || node.dataset.stringifyType === STRINGIFY_LINE_BREAK) {
       return "\n"
     }
 
@@ -778,22 +780,7 @@ function extractStructuredText(root: HTMLElement): string {
     }
 
     const tagName = node.tagName
-    const isPre =
-      tagName === "PRE" ||
-      node.classList.contains(CLASS_MRKDWN_PRE) ||
-      node.dataset.stringifyType === "pre"
-    const isCode = !isPre && (tagName === "CODE" || node.dataset.stringifyType === "code")
-    const isBold = tagName === "B" || tagName === "STRONG" || node.dataset.stringifyType === "bold"
-    const isItalic = tagName === "I" || tagName === "EM" || node.dataset.stringifyType === "italic"
-    const isStrike =
-      tagName === "S" ||
-      tagName === "DEL" ||
-      tagName === "STRIKE" ||
-      node.dataset.stringifyType === "strike"
-    const isQuote =
-      tagName === "BLOCKQUOTE" ||
-      node.classList.contains(CLASS_MRKDWN_QUOTE) ||
-      node.dataset.stringifyType === "quote"
+    const { isPre, isCode, isBold, isItalic, isStrike, isQuote } = getElementInlineFormatFlags(node)
     const isListItem = tagName === "LI"
     const isClickable =
       tagName === "A" ||
@@ -827,31 +814,31 @@ function extractStructuredText(root: HTMLElement): string {
 
     if (isPre) {
       if (insidePre) return childrenText
-      return `\n\`\`\`\n${childrenText.trim()}\n\`\`\`\n`
+      return `\n${wrapCodeFence(childrenText.trim())}\n`
     }
     if (isCode && !insidePre && !insideCode) {
-      return wrapInline(childrenText, "`")
+      return wrapInlineCode(childrenText)
     }
     if (isBold && !insidePre && !insideCode) {
       const trimmed = childrenText.trim()
       if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
         return childrenText
       }
-      return wrapInline(childrenText, "*")
+      return wrapInlineFormat(childrenText, SLACK_FORMAT_MARKERS.bold)
     }
     if (isItalic && !insidePre && !insideCode) {
       const trimmed = childrenText.trim()
       if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
         return childrenText
       }
-      return wrapInline(childrenText, "_")
+      return wrapInlineFormat(childrenText, SLACK_FORMAT_MARKERS.italic)
     }
     if (isStrike && !insidePre && !insideCode) {
       const trimmed = childrenText.trim()
       if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
         return childrenText
       }
-      return wrapInline(childrenText, "~")
+      return wrapInlineFormat(childrenText, SLACK_FORMAT_MARKERS.strike)
     }
     if (isClickable && !insidePre && !insideCode) {
       const href = node.getAttribute("href") ?? ""
@@ -866,15 +853,20 @@ function extractStructuredText(root: HTMLElement): string {
       if (node.classList.contains(CLASS_TIMESTAMP)) return childrenText
 
       const trimmed = childrenText.trim()
-      const isChannel =
+      const hasChannelAttrs =
         node.dataset.stringifyType === "channel" ||
         node.classList.contains(CLASS_CHANNEL_NAME) ||
         node.classList.contains(CLASS_MRKDWN_CHANNEL) ||
         node.classList.contains(CLASS_INTERNAL_CHANNEL_LINK) ||
         node.getAttribute("data-qa") === DATA_QA_CHANNEL_LINK ||
         Boolean(node.getAttribute(ATTR_DATA_CHANNEL_ID)) ||
-        Boolean(node.getAttribute(ATTR_DATA_CHANNEL_NAME)) ||
-        href.includes("/archives/")
+        Boolean(node.getAttribute(ATTR_DATA_CHANNEL_NAME))
+      const isArchivesChannelLink =
+        href.includes("/archives/") &&
+        !PERMALINK_TS_REGEX.test(href) &&
+        !THREAD_TS_PARAM_REGEX.test(href) &&
+        trimmed.startsWith("#")
+      const isChannel = hasChannelAttrs || isArchivesChannelLink
       if (isChannel) {
         const rawName = node.getAttribute(ATTR_DATA_CHANNEL_NAME) || trimmed
         const cleanName = rawName.replace(/^[#@]/, "").trim()
@@ -953,19 +945,13 @@ function extractStructuredText(root: HTMLElement): string {
     root.querySelector?.(`blockquote, .${CLASS_MRKDWN_QUOTE}, [data-stringify-type='quote']`),
   )
   const textWithQuotes = !hasQuoteInRoot ? escapeLeadingPlainQuotes(raw) : raw
-  let collapsedLists = textWithQuotes
-    .replace(/[ \t\u00A0]+\n/g, "\n")
-    .replace(/\n[ \t\u00A0]+(?=\[|https?:\/\/)/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-  let prev = ""
-  while (prev !== collapsedLists) {
-    prev = collapsedLists
-    collapsedLists = collapsedLists.replace(
-      /((?:^|\n)[ \t]*(?:[-*+•]|\d+[.)])[ \t]+[^\n]*)\n\n+(?=[ \t]*(?:[-*+•]|\d+[.)])[ \t]+)/g,
-      "$1\n",
-    )
-  }
-  return stripEditedBadge(collapsedLists.replace(/^\n+|\s+$/g, ""))
+  const normalizedLists = collapseListBlankLines(
+    textWithQuotes
+      .replace(/[ \t\u00A0]+\n/g, "\n")
+      .replace(/\n[ \t\u00A0]+(?=\[|https?:\/\/)/g, "\n")
+      .replace(/\n{3,}/g, "\n\n"),
+  )
+  return stripEditedBadge(normalizedLists.replace(/^\n+|\s+$/g, ""))
 }
 
 export function getTranslationAnchor(node: HTMLElement): HTMLElement | undefined {
@@ -1021,6 +1007,18 @@ export function getSlackThemeProbeElement(): HTMLElement | undefined {
   )
 }
 
+function findHeaderPermalink(node: HTMLElement, selector: string): string | undefined {
+  for (const link of node.querySelectorAll<HTMLAnchorElement>(selector)) {
+    if (
+      !link.closest(THREAD_LINK_EXCLUDE_CONTAINERS_SELECTOR) &&
+      !link.closest(ATTACHMENT_SELECTOR)
+    ) {
+      return link.href
+    }
+  }
+  return undefined
+}
+
 function findMessageId(node: HTMLElement): string | undefined {
   const directId = node.dataset.messageId ?? node.dataset.ts
   if (directId) return directId
@@ -1029,7 +1027,7 @@ function findMessageId(node: HTMLElement): string | undefined {
   const nestedId = nested?.dataset.messageId ?? nested?.dataset.ts
   if (nestedId) return nestedId
 
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_MESSAGE_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_MESSAGE_SELECTOR)
   if (permalink) {
     const match = permalink.match(PERMALINK_TS_REGEX)
     if (match) return `${match[1]}.${match[2]}`
@@ -1039,7 +1037,7 @@ function findMessageId(node: HTMLElement): string | undefined {
 }
 
 function findMessageTimestamp(node: HTMLElement): string | undefined {
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_MESSAGE_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_MESSAGE_SELECTOR)
   if (permalink) {
     try {
       const match = new URL(permalink, window.location.origin).pathname.match(
@@ -1070,7 +1068,7 @@ function findConversationId(node: HTMLElement): string | undefined {
     .messageChannel
   if (blockChannel) return blockChannel
 
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_ARCHIVES_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_ARCHIVES_SELECTOR)
   if (permalink) {
     const archivesMatch = permalink.match(PERMALINK_ARCHIVES_CID_REGEX)
     if (archivesMatch) return archivesMatch[1]
@@ -1179,11 +1177,15 @@ function isIgnoredDisplayNode(node: HTMLElement): boolean {
 
 function isSystemMessageNode(node: HTMLElement): boolean {
   if (node.matches(SYSTEM_SELECTOR) || node.querySelector(SYSTEM_SELECTOR)) return true
+  if (node.dataset.messageType === "system") return true
+  if (node.dataset.subtype && SYSTEM_SUBTYPES.has(node.dataset.subtype)) return true
   const ariaLabel = node.getAttribute("aria-label")?.toLowerCase() ?? ""
   if (ariaLabel.includes("system message") || ariaLabel.includes("channel activity")) return true
   const qa = node.dataset.qa?.toLowerCase() ?? ""
   if (qa.includes("system") || qa.includes("notification")) return true
-  if (node.querySelector(AUTOMATED_MESSAGE_BODY_SELECTOR)) {
+  if (
+    node.querySelector(`${AUTOMATED_MESSAGE_BODY_SELECTOR}, .c-message_kit__message--automated`)
+  ) {
     return true
   }
   return false
@@ -1262,13 +1264,15 @@ const lastKnownClusterByConversation = new Map<
 const CLUSTER_CACHE_MAX_GAP_SECONDS = 600
 
 function isDirectBotNode(node: HTMLElement): boolean {
-  if (node.dataset.botId !== undefined) return true
+  if (node.dataset.botId !== undefined || node.dataset.subtype === "bot_message") return true
+  if (node.querySelector("[data-subtype='bot_message']")) return true
   if (node.querySelector(BOT_BADGE_SELECTOR)) return true
   if (node.querySelector(BOT_AVATAR_SERVICE_SELECTOR)) return true
   if (node.matches(SLACKBOT_DOM_SELECTOR) || node.querySelector(SLACKBOT_DOM_SELECTOR)) return true
 
   const senderId =
     node.dataset.memberId ??
+    node.dataset.userId ??
     node.querySelector<HTMLElement>(SENDER_DATA_SELECTOR)?.dataset.messageSender
   if (senderId === SLACKBOT_MEMBER_ID || (senderId && BOT_ID_REGEX.test(senderId))) {
     return true
@@ -1291,7 +1295,8 @@ function isBotNode(node: HTMLElement, conversationId?: string, timestampStr?: st
       if (
         cached &&
         Number.isFinite(ts) &&
-        Math.abs(ts - cached.timestamp) <= CLUSTER_CACHE_MAX_GAP_SECONDS
+        ts >= cached.timestamp &&
+        ts - cached.timestamp <= CLUSTER_CACHE_MAX_GAP_SECONDS
       ) {
         return cached.isBot
       }
@@ -1299,6 +1304,26 @@ function isBotNode(node: HTMLElement, conversationId?: string, timestampStr?: st
   }
 
   return false
+}
+
+function hasTranslatableDomText(container: HTMLElement, extraExcludeSelector?: string): boolean {
+  const clone = container.cloneNode(true) as HTMLElement
+  const excludeSelector = [
+    MENTION_SELECTOR,
+    EMOJI_SELECTOR,
+    LINK_SELECTOR,
+    IGNORED_TEXT_IN_SKIP_CHECK_SELECTOR,
+    MEDIA_AND_FILES_SELECTOR,
+    EDITED_LABEL_SELECTOR,
+    NON_CONTENT_CHROME_SELECTOR,
+    ...(extraExcludeSelector ? [extraExcludeSelector] : []),
+  ].join(", ")
+  for (const el of Array.from(clone.querySelectorAll(excludeSelector))) {
+    el.remove()
+  }
+  const remainingText = clone.textContent ?? ""
+  const remainingLetters = remainingText.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
+  return remainingLetters.length > 0
 }
 
 function getMessageSkipReason(
@@ -1319,51 +1344,52 @@ function getMessageSkipReason(
     return SKIP_REASON_EMPTY
   }
 
-  // If message has a forwarded message card, it contains forwarded content
-  const hasForwardedCard = Boolean(node.querySelector(FORWARDED_CARD_SELECTOR))
-  if (hasForwardedCard) {
+  // Inspect both main message text and forwarded/attachment cards in DOM to
+  // accurately detect mentions, emojis, and URLs without misclassifying card shares.
+  const textContainer = getMainTextNode(node)
+  const cardContentNodes: HTMLElement[] = []
+  for (const card of Array.from(
+    node.querySelectorAll<HTMLElement>(FORWARDED_AND_ATTACHMENTS_SELECTOR),
+  )) {
+    if (card.parentElement?.closest(FORWARDED_CARD_PARENT_CHECK_SELECTOR)) continue
+    const contentNode =
+      card.querySelector<HTMLElement>(FORWARDED_CONTENT_SELECTOR) ??
+      Array.from(card.querySelectorAll<HTMLElement>(RICH_TEXT_BLOCK_OR_SECTION_SELECTOR)).find(
+        (el) => !el.closest(FORWARDED_HEADER_SELECTOR),
+      )
+    if (contentNode) cardContentNodes.push(contentNode)
+  }
+
+  if (textContainer || cardContentNodes.length > 0) {
+    const mainHasLetters = textContainer ? hasTranslatableDomText(textContainer) : false
+    const cardHasLetters = cardContentNodes.some((cardNode) =>
+      hasTranslatableDomText(cardNode, FORWARDED_HEADER_SELECTOR),
+    )
+    if (!mainHasLetters && !cardHasLetters) {
+      return SKIP_REASON_NO_TEXT
+    }
     return undefined
   }
 
-  // Inspect the main message text element in DOM to accurately detect mentions, emojis, URLs
-  const textContainer = getMainTextNode(node)
-  if (textContainer) {
-    const clone = textContainer.cloneNode(true) as HTMLElement
-    const mentions = Array.from(clone.querySelectorAll(MENTION_SELECTOR))
-    const emojis = Array.from(clone.querySelectorAll(EMOJI_SELECTOR))
-    const links = Array.from(clone.querySelectorAll(LINK_SELECTOR))
-    const ignored = Array.from(clone.querySelectorAll(IGNORED_TEXT_IN_SKIP_CHECK_SELECTOR))
+  // Fallback regex check if neither main textContainer nor card contentNode is matched
+  const withoutSyntheticHeaders = trimmed.replace(/^>[ \t]*↳[^\n]*$/gm, "")
+  const noUrls = withoutSyntheticHeaders
+    .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|mailto:|slack:\/\/)[^\s)]+\)/g, "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .trim()
+  const noMentions = noUrls
+    .replace(/@[a-zA-Z0-9._-]+/g, "")
+    .replace(/#[a-zA-Z0-9._-]+/g, "")
+    .replace(/<![a-zA-Z0-9._-]+>/g, "")
+    .trim()
+  const noEmojis = noMentions
+    .replace(/:[a-zA-Z0-9_+:-]+:/g, "")
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .trim()
+  const remainingLetters = noEmojis.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
 
-    for (const el of [...mentions, ...emojis, ...links, ...ignored]) {
-      el.remove()
-    }
-
-    const remainingText = clone.textContent ?? ""
-    const remainingLetters = remainingText.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
-
-    if (remainingLetters.length === 0) {
-      return SKIP_REASON_NO_TEXT
-    }
-  } else {
-    // Fallback regex check if textContainer is absent
-    const noUrls = trimmed
-      .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|slack:\/\/)[^\s)]+\)/g, "")
-      .replace(/https?:\/\/\S+/gi, "")
-      .trim()
-    const noMentions = noUrls
-      .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(slack:\/\/mention\)/g, "")
-      .replace(/@[a-zA-Z0-9._-]+/g, "")
-      .replace(/<![a-zA-Z0-9._-]+>/g, "")
-      .trim()
-    const noEmojis = noMentions
-      .replace(/:[a-zA-Z0-9_+:-]+:/g, "")
-      .replace(/\p{Extended_Pictographic}/gu, "")
-      .trim()
-    const remainingLetters = noEmojis.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
-
-    if (remainingLetters.length === 0) {
-      return SKIP_REASON_NO_TEXT
-    }
+  if (remainingLetters.length === 0) {
+    return SKIP_REASON_NO_TEXT
   }
 
   return undefined
@@ -1376,6 +1402,7 @@ function extractAuthor(
 ): AuthorIdentity {
   const memberId =
     node.dataset.memberId ??
+    node.dataset.userId ??
     node.querySelector<HTMLElement>(SENDER_DATA_SELECTOR)?.dataset.messageSender
   const displayName =
     node.querySelector<HTMLElement>(SENDER_QA_SELECTOR)?.dataset.stringifyText ??
@@ -1392,8 +1419,9 @@ function extractAuthor(
       memberId: resolvedMemberId,
       displayName: displayName || resolvedMemberId,
     }
-    if (conversationId && timestampStr) {
-      const ts = Number.parseFloat(timestampStr)
+    const effectiveTsStr = findMessageTimestamp(node) ?? timestampStr
+    if (conversationId && effectiveTsStr) {
+      const ts = Number.parseFloat(effectiveTsStr)
       if (Number.isFinite(ts)) {
         lastKnownClusterByConversation.set(conversationId, {
           timestamp: ts,
@@ -1420,7 +1448,8 @@ function extractAuthor(
       if (
         cached &&
         Number.isFinite(ts) &&
-        Math.abs(ts - cached.timestamp) <= CLUSTER_CACHE_MAX_GAP_SECONDS
+        ts >= cached.timestamp &&
+        ts - cached.timestamp <= CLUSTER_CACHE_MAX_GAP_SECONDS
       ) {
         return cached.author
       }

@@ -34,3 +34,56 @@ export async function getProviderSettings(): Promise<ProviderSettings> {
 export async function saveProviderSettings(settings: ProviderSettings): Promise<void> {
   await chrome.storage.local.set({ [SETTINGS_KEY]: settings })
 }
+
+export type BaseUrlValidationResult =
+  | {
+      ok: true
+      url: URL
+      normalizedBaseUrl: string
+      endpoint: string
+    }
+  | {
+      ok: false
+      error: string
+    }
+
+export function validateProviderBaseUrl(rawUrl: string): BaseUrlValidationResult {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) {
+    return { ok: false, error: "Use an HTTPS endpoint, or HTTP on localhost only." }
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return { ok: false, error: "AI endpoint URL must not include query parameters or fragments." }
+  }
+
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return { ok: false, error: "Use an HTTPS endpoint, or HTTP on localhost only." }
+  }
+
+  if (url.username || url.password) {
+    return { ok: false, error: "AI endpoint URL must not include credentials." }
+  }
+  if (url.search || url.hash) {
+    return { ok: false, error: "AI endpoint URL must not include query parameters or fragments." }
+  }
+
+  const hostname = url.hostname.toLowerCase()
+  const isLocalHttp =
+    url.protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1")
+  if (url.protocol !== "https:" && !isLocalHttp) {
+    return { ok: false, error: "Use an HTTPS endpoint, or HTTP on localhost only." }
+  }
+  if (hostname === "app.slack.com") {
+    return { ok: false, error: "AI endpoint URL cannot target app.slack.com." }
+  }
+
+  const normalizedBaseUrl = url.toString().replace(/\/+$/, "")
+  const endpoint = normalizedBaseUrl.endsWith("/chat/completions")
+    ? normalizedBaseUrl
+    : `${normalizedBaseUrl}/chat/completions`
+
+  return { ok: true, url, normalizedBaseUrl, endpoint }
+}

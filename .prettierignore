@@ -1,4 +1,6 @@
+.husky/
 dist/
 release/
 node_modules/
 package-lock.json
+coverage/

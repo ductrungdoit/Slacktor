@@ -3,8 +3,9 @@
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@test/*": ["../../test/*"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "tests"]
 }

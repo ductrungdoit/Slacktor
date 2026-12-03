@@ -27,6 +27,7 @@ import { useProviderStatus } from "@/hooks/useProviderStatus"
 import { useQuickTranslator } from "@/hooks/useQuickTranslator"
 import { useSlackStats } from "@/hooks/useSlackStats"
 import { useThemeMode } from "@/hooks/useThemeMode"
+import { toast } from "@/hooks/useToast"
 
 type TabKey = "quick" | "history" | "settings"
 
@@ -40,7 +41,7 @@ export function App() {
   const settingsResetRef = useRef<(() => void) | undefined>(undefined)
 
   const provider = useProviderSettings()
-  const status = useProviderStatus(provider.configured)
+  const status = useProviderStatus(provider.savedConfigured)
   const slackStats = useSlackStats()
   const quick = useQuickTranslator()
   const logs = useLogs()
@@ -58,8 +59,10 @@ export function App() {
   }
 
   const handleDiscardAndSwitch = () => {
-    // Reset the form to its last-saved state, then navigate.
+    // Reset the form and draft to their last-saved state, then navigate.
+    provider.resetDraft()
     settingsResetRef.current?.()
+    setSettingsDirty(false)
     if (pendingTab) setActiveTab(pendingTab)
     setPendingTab(null)
     setDiscardDialogOpen(false)
@@ -86,7 +89,13 @@ export function App() {
         <Header
           status={status}
           showTranslations={provider.draft.showTranslations}
-          onToggleShowTranslations={(next) => void provider.setShowTranslations(next)}
+          onToggleShowTranslations={(next) =>
+            void provider.setShowTranslations(next).catch((error: unknown) => {
+              toast.error(
+                error instanceof Error ? error.message : "Could not update translation visibility.",
+              )
+            })
+          }
           onOpenLogs={() => setLogsOpen(true)}
           hasProviderError={status.state === "error"}
         />
@@ -171,7 +180,11 @@ export function App() {
       <LogsDialog open={logsOpen} onOpenChange={setLogsOpen} logsState={logs} />
       <PrivacyConsentDialog
         open={provider.loaded && !provider.draft.privacyConsent}
-        onAccept={() => void provider.acceptPrivacyConsent()}
+        onAccept={() =>
+          void provider.acceptPrivacyConsent().catch((error: unknown) => {
+            toast.error(error instanceof Error ? error.message : "Could not save privacy consent.")
+          })
+        }
       />
       <Toaster />
     </TooltipProvider>

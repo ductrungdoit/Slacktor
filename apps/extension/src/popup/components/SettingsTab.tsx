@@ -54,7 +54,7 @@ export function SettingsTab({
 
   const form = useForm<ProviderFormValues>({
     resolver: zodResolver(providerSettingsSchema),
-    defaultValues: toProviderFormValues(provider.draft),
+    defaultValues: toProviderFormValues(provider.saved),
   })
   const isDirty = form.formState.isDirty
 
@@ -67,8 +67,8 @@ export function SettingsTab({
   }, [isDirty, onDirtyChange])
 
   useEffect(() => {
-    if (resetRef) resetRef.current = () => form.reset()
-  })
+    if (resetRef) resetRef.current = () => form.reset(toProviderFormValues(provider.saved))
+  }, [resetRef, form, provider.saved])
 
   useEffect(() => {
     if (!focusTargetLanguage) return

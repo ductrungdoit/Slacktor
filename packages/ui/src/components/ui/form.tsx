@@ -1,4 +1,5 @@
 import { cn } from "cn"
+import { Slot } from "radix-ui"
 import * as React from "react"
 import {
   Controller,
@@ -96,13 +97,13 @@ const FormLabel = React.forwardRef<
 FormLabel.displayName = "FormLabel"
 
 const FormControl = React.forwardRef<
-  React.ComponentRef<"div">,
-  React.HTMLAttributes<HTMLDivElement>
+  React.ComponentRef<typeof Slot.Root>,
+  React.ComponentPropsWithoutRef<typeof Slot.Root>
 >(({ ...props }, ref) => {
   const { error, formItemId, formDescriptionId, formMessageId } = useFormField()
 
   return (
-    <div
+    <Slot.Root
       ref={ref}
       id={formItemId}
       aria-describedby={!error ? formDescriptionId : `${formDescriptionId} ${formMessageId}`}

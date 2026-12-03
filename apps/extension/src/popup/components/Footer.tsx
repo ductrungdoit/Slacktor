@@ -22,27 +22,43 @@ export function Footer({ stats, unavailable }: FooterProps) {
     : `${stats?.translatedToday ?? 0} translated today · ${stats?.requestsToday ?? 0} LLM requests`
 
   const retranslateAll = () => {
-    void sendExtensionMessage<{ ok: boolean; queued?: number }>({
+    void sendExtensionMessage<{ ok: boolean; queued?: number; error?: string }>({
       type: "retranslate-visible-from-popup",
-    }).then((response) => {
-      if (response?.ok) {
-        toast.success(`${response.queued ?? 0} visible messages queued for retranslation.`)
-      } else {
-        toast.error("No visible Slack messages could be retranslated.")
-      }
     })
+      .then((response) => {
+        if (response?.ok) {
+          toast.success(`${response.queued ?? 0} visible messages queued for retranslation.`)
+        } else {
+          toast.error(response?.error || "No visible Slack messages could be retranslated.")
+        }
+      })
+      .catch((error: unknown) => {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : "No visible Slack messages could be retranslated.",
+        )
+      })
   }
 
   const terminateAll = () => {
-    void sendExtensionMessage<{ ok: boolean }>({ type: "terminate-slack-translations" }).then(
-      (response) => {
+    void sendExtensionMessage<{ ok: boolean; error?: string }>({
+      type: "terminate-slack-translations",
+    })
+      .then((response) => {
         if (response?.ok) {
           toast.success("Queued translations stopped. Active translations will finish.")
         } else {
-          toast.error("Could not stop translations on the active Slack tab.")
+          toast.error(response?.error || "Could not stop translations on the active Slack tab.")
         }
-      },
-    )
+      })
+      .catch((error: unknown) => {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : "Could not stop translations on the active Slack tab.",
+        )
+      })
   }
 
   return (

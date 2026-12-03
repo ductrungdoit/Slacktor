@@ -1,6 +1,7 @@
 import {
   normalizeSlackMessageId,
   type RawSlackMessage,
+  SAME_LANGUAGE_SENTINEL,
   type ThreadContextMessage,
   type ThreadContextPlan,
 } from "../shared/types"
@@ -64,36 +65,40 @@ export async function saveContextMessage(
 ): Promise<void> {
   const database = await openDatabase()
   const id = messageKey(message)
-  const existing = await getEntry<StoredContextMessage>(database, id)
-  const preserveExistingTranslation =
-    existing && existing.sourceText === message.sourceText && !cachedTranslation
   const validCachedTranslation =
     cachedTranslation &&
     cachedTranslation.translation &&
-    cachedTranslation.translation !== "__SLKT_SAME_LANG__"
+    cachedTranslation.translation !== SAME_LANGUAGE_SENTINEL
       ? cachedTranslation
       : undefined
+  const observedAt = Date.now()
 
-  const entry: StoredContextMessage = {
-    ...message,
-    id,
-    channelKey: getChannelKey(message) ?? existing?.channelKey,
-    threadKey: getThreadKey(message) ?? existing?.threadKey,
-    timestampValue:
-      parseSlackTimestampValue(message.timestamp ?? message.messageId) ?? existing?.timestampValue,
-    translatedText: validCachedTranslation
-      ? validCachedTranslation.translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
-      : preserveExistingTranslation
-        ? existing.translatedText
-        : undefined,
-    translatedLanguage: validCachedTranslation
-      ? validCachedTranslation.targetLanguage.trim()
-      : preserveExistingTranslation
-        ? existing.translatedLanguage
-        : undefined,
-    observedAt: Date.now(),
-  }
-  await transaction(database, "readwrite", (store) => store.put(entry))
+  const entry = await readModifyWriteEntry<StoredContextMessage>(database, id, (existing) => {
+    const preserveExistingTranslation =
+      existing && existing.sourceText === message.sourceText && !cachedTranslation
+    return {
+      ...message,
+      id,
+      channelKey: getChannelKey(message) ?? existing?.channelKey,
+      threadKey: getThreadKey(message) ?? existing?.threadKey,
+      timestampValue:
+        parseSlackTimestampValue(message.timestamp ?? message.messageId) ??
+        existing?.timestampValue,
+      translatedText: validCachedTranslation
+        ? validCachedTranslation.translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
+        : preserveExistingTranslation
+          ? existing.translatedText
+          : undefined,
+      translatedLanguage: validCachedTranslation
+        ? validCachedTranslation.targetLanguage.trim()
+        : preserveExistingTranslation
+          ? existing.translatedLanguage
+          : undefined,
+      observedAt,
+    }
+  })
+
+  if (!entry) return
 
   const activityScopeKey = entry.threadKey ?? entry.channelKey
   if (activityScopeKey) {
@@ -124,37 +129,40 @@ export async function saveContextMessageTranslation(
   translation: string,
   targetLanguage: string,
 ): Promise<void> {
-  if (!translation || translation === "__SLKT_SAME_LANG__") return
+  if (!translation || translation === SAME_LANGUAGE_SENTINEL) return
   try {
     const database = await openDatabase()
     const id = messageKey(message)
-    const existing = await getEntry<StoredContextMessage>(database, id)
     const truncated = translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
     const normalizedLang = targetLanguage.trim()
-    if (existing) {
-      if (existing.translatedText === truncated && existing.translatedLanguage === normalizedLang) {
-        return
-      }
-      await transaction(database, "readwrite", (store) =>
-        store.put({
+    await readModifyWriteEntry<StoredContextMessage>(database, id, (existing) => {
+      if (existing) {
+        if (existing.sourceText !== message.sourceText) {
+          return undefined
+        }
+        if (
+          existing.translatedText === truncated &&
+          existing.translatedLanguage === normalizedLang
+        ) {
+          return undefined
+        }
+        return {
           ...existing,
           translatedText: truncated,
           translatedLanguage: normalizedLang,
-        }),
-      )
-      return
-    }
-    const entry: StoredContextMessage = {
-      ...message,
-      id,
-      channelKey: getChannelKey(message),
-      threadKey: getThreadKey(message),
-      timestampValue: parseSlackTimestampValue(message.timestamp ?? message.messageId),
-      translatedText: truncated,
-      translatedLanguage: normalizedLang,
-      observedAt: Date.now(),
-    }
-    await transaction(database, "readwrite", (store) => store.put(entry))
+        }
+      }
+      return {
+        ...message,
+        id,
+        channelKey: getChannelKey(message),
+        threadKey: getThreadKey(message),
+        timestampValue: parseSlackTimestampValue(message.timestamp ?? message.messageId),
+        translatedText: truncated,
+        translatedLanguage: normalizedLang,
+        observedAt: Date.now(),
+      }
+    })
   } catch {
     // Best-effort bilingual context update must never fail translation flow.
   }
@@ -945,13 +953,31 @@ export async function clearThreadSummaries(): Promise<void> {
   await transactionForStore(database, SUMMARY_STORE_NAME, "readwrite", (store) => store.clear())
 }
 
+let databasePromise: Promise<IDBDatabase> | undefined
+
 export function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (databasePromise) return databasePromise
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, SLACKTOR_DB_VERSION)
-    request.onerror = () => reject(request.error)
+    request.onerror = () => {
+      if (databasePromise === opening) databasePromise = undefined
+      reject(request.error)
+    }
     request.onupgradeneeded = () => upgradeSlacktorDatabase(request)
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      const db = request.result
+      db.onversionchange = () => {
+        db.close()
+        if (databasePromise === opening) databasePromise = undefined
+      }
+      db.onclose = () => {
+        if (databasePromise === opening) databasePromise = undefined
+      }
+      resolve(db)
+    }
   })
+  databasePromise = opening
+  return opening
 }
 
 function transaction<T>(
@@ -984,6 +1010,29 @@ function getEntry<T>(database: IDBDatabase, key: IDBValidKey): Promise<T | undef
     const request = database.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(key)
     request.onerror = () => reject(request.error)
     request.onsuccess = () => resolve(request.result as T | undefined)
+  })
+}
+
+function readModifyWriteEntry<T>(
+  database: IDBDatabase,
+  key: IDBValidKey,
+  transform: (existing: T | undefined) => T | undefined,
+): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(STORE_NAME, "readwrite")
+    const store = tx.objectStore(STORE_NAME)
+    let resultValue: T | undefined
+    tx.oncomplete = () => resolve(resultValue)
+    tx.onerror = () => reject(tx.error)
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"))
+    const getRequest = store.get(key)
+    getRequest.onsuccess = () => {
+      const next = transform(getRequest.result as T | undefined)
+      resultValue = next
+      if (next !== undefined) {
+        store.put(next)
+      }
+    }
   })
 }
 
@@ -1034,9 +1083,9 @@ async function refreshRootActivity(
 ): Promise<void> {
   if (!message.threadRootTs) return
   const rootKey = messageKey({ ...message, messageId: message.threadRootTs })
-  const root = await getEntry<StoredContextMessage>(database, rootKey)
-  if (!root) return
-  await transaction(database, "readwrite", (store) => store.put({ ...root, observedAt }))
+  await readModifyWriteEntry<StoredContextMessage>(database, rootKey, (root) =>
+    root ? { ...root, observedAt } : undefined,
+  )
 }
 
 async function cleanupInactiveContext(

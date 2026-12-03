@@ -1,0 +1,149 @@
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+describe("background/provider-fetch", () => {
+  beforeEach(() => {
+    vi.resetModules()
+  })
+
+  it("handles delay completion, pre-aborted signals, and mid-wait aborts", async () => {
+    vi.useFakeTimers()
+    const { delay } = await import("../../src/background/provider-fetch")
+
+    const preAborted = new AbortController()
+    preAborted.abort(new DOMException("already aborted", "AbortError"))
+    await expect(delay(100, preAborted.signal)).rejects.toThrow("already aborted")
+
+    const midController = new AbortController()
+    const pending = delay(1000, midController.signal)
+    midController.abort(new DOMException("stopped early", "AbortError"))
+    await expect(pending).rejects.toThrow("stopped early")
+
+    const done = delay(250)
+    await vi.advanceTimersByTimeAsync(250)
+    await expect(done).resolves.toBeUndefined()
+  })
+
+  it("spaces non-bypassed requests by 500ms, counts LLM requests, and allows bypassRateLimit", async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date("2026-11-28T12:00:00Z"))
+
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { providerFetch } = await import("../../src/background/provider-fetch")
+    const { getDailyUsageStats } = await import("../../src/background/usage-stats")
+
+    const first = providerFetch("https://api.example.com/v1/chat/completions")
+    const second = providerFetch("https://api.example.com/v1/chat/completions")
+    const urgent = providerFetch("https://api.example.com/v1/chat/completions", undefined, {
+      bypassRateLimit: true,
+    })
+
+    await urgent
+    await first
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(499)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await second
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    const stats = await getDailyUsageStats()
+    expect(stats.llmRequests).toBe(3)
+  })
+
+  it("throws ProviderTimeoutError when fetch times out and prioritizes caller abort", async () => {
+    vi.useFakeTimers()
+    const { ProviderTimeoutError, providerFetch } =
+      await import("../../src/background/provider-fetch")
+
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"))
+          })
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const timedRequest = providerFetch("https://api.example.com/v1", undefined, {
+      timeoutMs: 2000,
+    })
+    const timedAssertion = expect(timedRequest).rejects.toBeInstanceOf(ProviderTimeoutError)
+    await vi.advanceTimersByTimeAsync(2000)
+    await timedAssertion
+
+    const callerController = new AbortController()
+    const abortedRequest = providerFetch(
+      "https://api.example.com/v1",
+      { signal: callerController.signal },
+      { bypassRateLimit: true, timeoutMs: 2000 },
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    callerController.abort(new DOMException("User cancelled", "AbortError"))
+    await expect(abortedRequest).rejects.toThrow("User cancelled")
+  })
+
+  it("reads JSON/text, normalizes stalled stream timeouts, and cancels response bodies", async () => {
+    vi.useFakeTimers()
+    const {
+      cancelProviderResponse,
+      providerFetch,
+      ProviderTimeoutError,
+      readProviderJson,
+      readProviderText,
+    } = await import("../../src/background/provider-fetch")
+
+    const jsonResponse = new Response(JSON.stringify({ ok: true }), { status: 200 })
+    const textResponse = new Response("hello", { status: 200 })
+    const cancelSpy = vi.fn(async () => undefined)
+    const cancelableResponse = {
+      body: { cancel: cancelSpy },
+    } as unknown as Response
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse)
+      .mockResolvedValueOnce(textResponse)
+      .mockImplementationOnce((_input: RequestInfo | URL, init?: RequestInit) => {
+        const stalledStream = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              controller.error(init.signal?.reason ?? new DOMException("Aborted", "AbortError"))
+            })
+          },
+        })
+        return Promise.resolve(new Response(stalledStream, { status: 200 }))
+      })
+      .mockResolvedValueOnce(cancelableResponse)
+    vi.stubGlobal("fetch", fetchMock)
+
+    const res1 = await providerFetch("https://api.example.com/1", undefined, {
+      bypassRateLimit: true,
+    })
+    await expect(readProviderJson<{ ok: boolean }>(res1)).resolves.toEqual({ ok: true })
+
+    const res2 = await providerFetch("https://api.example.com/2", undefined, {
+      bypassRateLimit: true,
+    })
+    await expect(readProviderText(res2)).resolves.toBe("hello")
+
+    const res3 = await providerFetch("https://api.example.com/3", undefined, {
+      bypassRateLimit: true,
+      timeoutMs: 1000,
+    })
+    const stalledPromise = readProviderText(res3)
+    const stalledAssertion = expect(stalledPromise).rejects.toBeInstanceOf(ProviderTimeoutError)
+    await vi.advanceTimersByTimeAsync(1000)
+    await stalledAssertion
+
+    const res4 = await providerFetch("https://api.example.com/4", undefined, {
+      bypassRateLimit: true,
+    })
+    await cancelProviderResponse(res4)
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+  })
+})

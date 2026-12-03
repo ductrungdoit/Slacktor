@@ -5,15 +5,21 @@
     "paths": {
       "@/*": ["./apps/extension/src/popup/*"],
       "@slacktor/ui": ["./packages/ui/src/index.ts"],
-      "@slacktor/ui/*": ["./packages/ui/src/*"]
+      "@slacktor/ui/*": ["./packages/ui/src/*"],
+      "@test/*": ["./test/*"]
     }
   },
   "include": [
     "apps/extension/src",
+    "apps/extension/tests",
     "apps/extension/vite.config.ts",
     "apps/site/src",
+    "apps/site/tests",
     "apps/site/vite.config.ts",
     "packages/ui/src",
-    "scripts"
+    "packages/ui/tests",
+    "scripts",
+    "test",
+    "vitest.config.ts"
   ]
 }

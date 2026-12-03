@@ -60,7 +60,7 @@ const FEATURES: Feature[] = [
 
 const SETUP_STEPS = [
   "Install Slacktor in Chrome or another Chromium browser.",
-  "Open the popup, review the data disclosure, and add your AI endpoint, model and API key.",
+  "Open the popup, accept the data disclosure, and save your AI endpoint, model and API key in Settings > Provider (Enable Slacktor turns on automatically in Settings > App).",
   "Open Slack in the browser. New messages are translated as they arrive, or on demand per message.",
 ]
 

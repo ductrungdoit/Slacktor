@@ -227,7 +227,7 @@ location detection in `apps/extension/src/content/message-observer.ts`.
 ## Documentation And Support
 
 - [Website](https://ductrungdoit.github.io/Slacktor/): about, changelog, and
-  privacy policy. Source in [`site/`](site).
+  privacy policy. Source in [`apps/site/`](apps/site).
 - [Internal docs index](docs/README.md)
 - [Architecture overview](docs/architecture/overview.md)
 - [Chrome Web Store listing](docs/release/chrome-web-store-listing.md)

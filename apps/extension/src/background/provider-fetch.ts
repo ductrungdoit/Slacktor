@@ -19,11 +19,21 @@ type ProviderFetchOptions = {
   timeoutMs?: number
 }
 
+const responseContext = new WeakMap<
+  Response,
+  {
+    cleanup: () => void
+    normalizeError: (error: unknown) => unknown
+  }
+>()
+
 export async function providerFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
   options: ProviderFetchOptions = {},
 ): Promise<Response> {
+  throwIfAborted(init?.signal)
+
   if (!options.bypassRateLimit) {
     let release: (() => void) | undefined
     const previous = scheduling
@@ -33,16 +43,50 @@ export async function providerFetch(
 
     await previous
     try {
+      throwIfAborted(init?.signal)
       const waitMs = Math.max(0, nextRequestAt - Date.now())
       if (waitMs > 0) await delay(waitMs, init?.signal)
+      throwIfAborted(init?.signal)
       nextRequestAt = Date.now() + MIN_REQUEST_INTERVAL_MS
     } finally {
       release?.()
     }
   }
 
+  throwIfAborted(init?.signal)
   await countLlmRequest()
   return fetchWithTimeout(input, init, options.timeoutMs ?? PROVIDER_TIMEOUT_MS)
+}
+
+export async function readProviderJson<T>(response: Response): Promise<T> {
+  const ctx = responseContext.get(response)
+  try {
+    return (await response.json()) as T
+  } catch (error) {
+    throw ctx ? ctx.normalizeError(error) : error
+  } finally {
+    ctx?.cleanup()
+    responseContext.delete(response)
+  }
+}
+
+export async function readProviderText(response: Response): Promise<string> {
+  const ctx = responseContext.get(response)
+  try {
+    return await response.text()
+  } catch (error) {
+    throw ctx ? ctx.normalizeError(error) : error
+  } finally {
+    ctx?.cleanup()
+    responseContext.delete(response)
+  }
+}
+
+export async function cancelProviderResponse(response: Response): Promise<void> {
+  const ctx = responseContext.get(response)
+  ctx?.cleanup()
+  responseContext.delete(response)
+  await response.body?.cancel().catch(() => undefined)
 }
 
 // The timeout starts after the rate-limit queue so queued requests are not
@@ -56,37 +100,75 @@ async function fetchWithTimeout(
   const controller = new AbortController()
   const callerSignal = init?.signal
   let timedOut = false
+  let cleanedUp = false
+  let timer: ReturnType<typeof setTimeout> | undefined
 
-  const onCallerAbort = () =>
+  const cleanup = () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    callerSignal?.removeEventListener("abort", onCallerAbort)
+  }
+
+  const onCallerAbort = () => {
+    cleanup()
     controller.abort(callerSignal?.reason ?? new DOMException("Request aborted.", "AbortError"))
-  if (callerSignal?.aborted) onCallerAbort()
-  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
+  }
 
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort(new ProviderTimeoutError(timeoutMs))
-  }, timeoutMs)
-  callerSignal?.addEventListener("abort", () => clearTimeout(timer), { once: true })
+  if (callerSignal?.aborted) {
+    onCallerAbort()
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
+    timer = setTimeout(() => {
+      timedOut = true
+      cleanup()
+      controller.abort(new ProviderTimeoutError(timeoutMs))
+    }, timeoutMs)
+  }
+
+  const normalizeError = (error: unknown): unknown => {
+    if (timedOut && !callerSignal?.aborted) {
+      return new ProviderTimeoutError(timeoutMs)
+    }
+    return error
+  }
 
   try {
-    return await fetch(input, { ...init, signal: controller.signal })
+    const response = await fetch(input, { ...init, signal: controller.signal })
+    if (!response.body) {
+      cleanup()
+    } else {
+      responseContext.set(response, { cleanup, normalizeError })
+    }
+    return response
   } catch (error) {
-    clearTimeout(timer)
-    if (timedOut && !callerSignal?.aborted) throw new ProviderTimeoutError(timeoutMs)
-    throw error
+    cleanup()
+    throw normalizeError(error)
   }
 }
 
-function delay(milliseconds: number, signal?: AbortSignal | null): Promise<void> {
+function throwIfAborted(signal?: AbortSignal | null): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Request aborted.", "AbortError")
+  }
+}
+
+export function delay(milliseconds: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Request aborted.", "AbortError"))
+  }
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(resolve, milliseconds)
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timeout)
-        reject(signal.reason ?? new DOMException("Request aborted.", "AbortError"))
-      },
-      { once: true },
-    )
+    const onAbort = () => {
+      clearTimeout(timeout)
+      reject(signal?.reason ?? new DOMException("Request aborted.", "AbortError"))
+    }
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, milliseconds)
+    signal?.addEventListener("abort", onAbort, { once: true })
   })
 }
