@@ -1,5 +1,5 @@
 import { cn } from "cn"
-import { Copy, Languages, Loader2, Settings as SettingsIcon, Undo2 } from "lucide-react"
+import { Copy, Languages, Loader2, Undo2 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader } from "@/components/ui/card"
@@ -21,35 +21,34 @@ import { QuickResultKey } from "../../shared/quick-history"
 
 type QuickTranslateTabProps = {
   quick: ReturnType<typeof useQuickTranslator>
-  /** Translate to language saved in Settings. The back translation always uses it. */
-  settingsLanguage: string
-  onOpenSettings: () => void
 }
 
-export function QuickTranslateTab({
-  quick,
-  settingsLanguage,
-  onOpenSettings,
-}: QuickTranslateTabProps) {
+function getLanguageOptions(current: string) {
+  const hasCustom =
+    Boolean(current.trim()) && !LANGUAGE_OPTIONS.some((option) => option.value === current)
+  return hasCustom ? [{ value: current, label: current }, ...LANGUAGE_OPTIONS] : LANGUAGE_OPTIONS
+}
+
+export function QuickTranslateTab({ quick }: QuickTranslateTabProps) {
   const {
+    loaded,
     draft,
     targetLanguage,
+    backTranslationLanguage,
     results,
     translating,
     setDraft,
     setTargetLanguage,
+    setBackTranslationLanguage,
     translate,
     clearSource,
   } = quick
 
-  // The back translation language is the Settings language, so offering it as
-  // the forward language would translate into the language of the source.
-  // Keep the currently selected value so the select never renders blank.
-  const targetLanguageOptions = LANGUAGE_OPTIONS.filter(
-    (option) => option.value !== settingsLanguage || option.value === targetLanguage,
-  )
+  const targetLanguageOptions = getLanguageOptions(targetLanguage)
+  const backLanguageOptions = getLanguageOptions(backTranslationLanguage)
   const languagesConflict =
-    targetLanguage.trim().toLowerCase() === settingsLanguage.trim().toLowerCase()
+    Boolean(targetLanguage.trim()) &&
+    targetLanguage.trim().toLowerCase() === backTranslationLanguage.trim().toLowerCase()
 
   return (
     <div className="flex flex-col gap-4 px-4 py-4">
@@ -72,31 +71,27 @@ export function QuickTranslateTab({
           </Select>
         </div>
         <div className="grid gap-1.5">
-          <Label className="text-muted-foreground text-xs">Then translate back to</Label>
-          <div className="border-input bg-muted/40 flex h-9 items-center justify-between gap-1 rounded-md border pr-1 pl-3 text-sm">
-            <span id="quick-back-language" className="truncate">
-              {settingsLanguage}
-            </span>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Back translation uses ${settingsLanguage} from Settings. Open Settings to change it`}
-                  onClick={onOpenSettings}
-                >
-                  <SettingsIcon />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Follows Settings. Click to change</TooltipContent>
-            </Tooltip>
-          </div>
+          <Label htmlFor="quick-back-language" className="text-muted-foreground text-xs">
+            Then translate back to
+          </Label>
+          <Select value={backTranslationLanguage} onValueChange={setBackTranslationLanguage}>
+            <SelectTrigger id="quick-back-language" className="w-full">
+              <SelectValue placeholder="Select language" />
+            </SelectTrigger>
+            <SelectContent>
+              {backLanguageOptions.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
       </div>
 
       {languagesConflict ? (
         <p role="alert" className="text-destructive text-xs">
-          Choose a Translate to language different from your Settings language ({settingsLanguage}).
+          Choose different languages for Translate to and Then translate back to.
         </p>
       ) : null}
 
@@ -116,7 +111,7 @@ export function QuickTranslateTab({
       <div className="flex gap-2">
         <Button
           className="flex-1"
-          disabled={translating || languagesConflict}
+          disabled={!loaded || translating || languagesConflict}
           onClick={() =>
             void translate().catch((error: unknown) => {
               toast.error(
@@ -128,7 +123,7 @@ export function QuickTranslateTab({
           {translating ? <Loader2 className="animate-spin" /> : null}
           Translate
         </Button>
-        <Button variant="outline" onClick={clearSource}>
+        <Button variant="outline" disabled={!loaded} onClick={clearSource}>
           Clear
         </Button>
       </div>
@@ -140,7 +135,10 @@ export function QuickTranslateTab({
             label={results.targetLanguage}
             text={results.translation}
             onCopy={() =>
-              void quick.copyResult(QuickResultKey.Translation).then(() => toast.success("Copied"))
+              void quick
+                .copyResult(QuickResultKey.Translation)
+                .then(() => toast.success("Copied"))
+                .catch(() => toast.error("Could not copy to clipboard."))
             }
           />
           <QuickResultCard
@@ -151,6 +149,7 @@ export function QuickTranslateTab({
               void quick
                 .copyResult(QuickResultKey.BackTranslation)
                 .then(() => toast.success("Copied"))
+                .catch(() => toast.error("Could not copy to clipboard."))
             }
           />
         </div>

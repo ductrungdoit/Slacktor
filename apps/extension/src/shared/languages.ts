@@ -25,6 +25,7 @@ const LANGUAGE_CODES: Record<Language, string> = {
 
 export const DEFAULT_SETTINGS_TARGET_LANGUAGE = Language.Vietnamese
 export const DEFAULT_QUICK_TARGET_LANGUAGE = Language.Japanese
+export const DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE = Language.Vietnamese
 /** Target language of the connection test request. It does not depend on the user's languages. */
 export const PROVIDER_TEST_LANGUAGE = Language.English
 

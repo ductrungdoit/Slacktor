@@ -19,10 +19,17 @@ export function useThemeMode() {
   }, [])
 
   useEffect(() => {
-    void loadThemeMode().then((mode) => {
-      setThemeModeState(mode)
-      applyThemeMode(mode)
-    })
+    let cancelled = false
+    void loadThemeMode()
+      .then((mode) => {
+        if (cancelled) return
+        setThemeModeState(mode)
+        applyThemeMode(mode)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   useEffect(() => {

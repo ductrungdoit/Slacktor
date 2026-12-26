@@ -37,7 +37,7 @@ export function toast(options: ToastOptions) {
   const id = Math.random().toString(36).slice(2)
   const variant = options.variant ?? "default"
   const duration = options.duration ?? DEFAULT_DURATION[variant]
-  _dispatch?.({ id, variant, duration, ...options })
+  _dispatch?.({ ...options, id, variant, duration })
 }
 
 /** Show a success toast (auto-closes after 4 s by default). */
@@ -63,7 +63,7 @@ export function useToast() {
     const id = Math.random().toString(36).slice(2)
     const variant = options.variant ?? "default"
     const duration = options.duration ?? DEFAULT_DURATION[variant]
-    setToasts((prev) => [...prev, { id, variant, duration, ...options }])
+    setToasts((prev) => [...prev, { ...options, id, variant, duration }])
     return id
   }, [])
 

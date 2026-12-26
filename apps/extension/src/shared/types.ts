@@ -37,6 +37,9 @@ export type ThreadContextPlan = {
   recentMessages: ThreadContextMessage[]
 }
 
+export const SAME_LANGUAGE_SENTINEL = "__SLKT_SAME_LANG__"
+export const MAX_SUMMARY_CHARS = 2_000
+
 export function normalizeSlackMessageId(value: string): string {
   const permalinkMatch = value.match(/^p(\d{10})(\d{6})$/)
   return permalinkMatch ? `${permalinkMatch[1]}.${permalinkMatch[2]}` : value

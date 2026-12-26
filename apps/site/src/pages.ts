@@ -11,8 +11,8 @@ export type SitePage = {
   description: string
 }
 
-export const SITE_PAGES: SitePage[] = [
-  {
+export const SITE_PAGES_BY_ID: Record<SitePageId, SitePage> = {
+  home: {
     id: "home",
     fileName: "index.html",
     path: "/",
@@ -21,7 +21,7 @@ export const SITE_PAGES: SitePage[] = [
     description:
       "Slacktor is a Chrome extension that shows a translation under each Slack Web message, using the OpenAI-compatible provider you configure.",
   },
-  {
+  about: {
     id: "about",
     fileName: "about.html",
     path: "/about.html",
@@ -30,7 +30,7 @@ export const SITE_PAGES: SitePage[] = [
     description:
       "How Slacktor translates Slack Web messages, what it needs from you, and what it deliberately does not do.",
   },
-  {
+  changelog: {
     id: "changelog",
     fileName: "changelog.html",
     path: "/changelog.html",
@@ -38,7 +38,7 @@ export const SITE_PAGES: SitePage[] = [
     title: "Slacktor changelog",
     description: "What changed in each Slacktor release.",
   },
-  {
+  "privacy-policy": {
     id: "privacy-policy",
     fileName: "privacy-policy.html",
     path: "/privacy-policy.html",
@@ -47,6 +47,13 @@ export const SITE_PAGES: SitePage[] = [
     description:
       "What data Slacktor handles, where it is sent, how long it is kept, and how to remove it.",
   },
+}
+
+export const SITE_PAGES: SitePage[] = [
+  SITE_PAGES_BY_ID.home,
+  SITE_PAGES_BY_ID.about,
+  SITE_PAGES_BY_ID.changelog,
+  SITE_PAGES_BY_ID["privacy-policy"],
 ]
 
 export function getPageHref(page: SitePage): string {

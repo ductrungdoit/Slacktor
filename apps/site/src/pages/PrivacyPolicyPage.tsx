@@ -4,7 +4,7 @@ import { PageHeader } from "../components/SiteLayout"
 
 // Published at /Slacktor/privacy-policy.html and referenced by the Chrome Web
 // Store listing. Update LAST_UPDATED whenever the policy text changes.
-const LAST_UPDATED = { iso: "2026-08-24", label: "August 24, 2026" }
+const LAST_UPDATED = { iso: "2026-11-13", label: "November 13, 2026" }
 
 export function PrivacyPolicyPage() {
   return (
@@ -27,10 +27,13 @@ export function PrivacyPolicyPage() {
           <ul>
             <li>User-generated Slack message text displayed in Slack Web.</li>
             <li>
-              Slack thread context, message identifiers, channel identifiers, author display names,
-              and timestamps needed to associate a translation with its conversation.
+              Slack thread and channel context, message identifiers, channel identifiers, author
+              display names, and timestamps needed to associate a translation with its conversation.
             </li>
-            <li>Text entered directly into Slacktor's Quick Translator.</li>
+            <li>
+              Draft text translated from the Slack message box or entered directly into Slacktor's
+              Quick Translator.
+            </li>
             <li>
               The AI endpoint, model name, API key, target language, privacy consent, and extension
               settings entered by the user.
@@ -44,7 +47,10 @@ export function PrivacyPolicyPage() {
           <h2>How data is used</h2>
           <p>Slacktor uses this data only to:</p>
           <ul>
-            <li>Translate Slack messages and text entered into Quick Translator.</li>
+            <li>
+              Translate Slack messages, Slack message box drafts, and text entered into Quick
+              Translator.
+            </li>
             <li>Use thread context to improve translation accuracy.</li>
             <li>Cache translations locally to reduce repeated AI requests.</li>
             <li>Maintain local thread context and rolling summaries for long conversations.</li>
@@ -54,8 +60,9 @@ export function PrivacyPolicyPage() {
           <h2>Data transmission</h2>
           <p>
             When translation is requested or automatic translation is enabled, Slacktor sends the
-            message being translated and applicable thread context to the AI endpoint configured by
-            the user. Quick Translator text is also sent to that endpoint.
+            message or Slack message box draft being translated and applicable conversation context
+            to the AI endpoint configured by the user. Quick Translator text is also sent to that
+            endpoint.
           </p>
           <p>
             Slacktor does not operate a developer-owned backend server. The developer does not
@@ -75,8 +82,8 @@ export function PrivacyPolicyPage() {
             </li>
             <li>Translation cache entries are stored locally in IndexedDB for up to 7 days.</li>
             <li>
-              Quick Translator history and diagnostic logs are stored locally and can be cleared
-              from the extension UI.
+              Translation history (from Quick Translator and the Slack message box) and diagnostic
+              logs are stored locally and can be cleared from the extension UI.
             </li>
           </ul>
           <p>

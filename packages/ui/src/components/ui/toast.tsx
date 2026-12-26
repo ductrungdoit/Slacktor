@@ -48,7 +48,9 @@ const toastVariants = cva(
   },
 )
 
-const VARIANT_ICON: Record<string, React.ReactNode> = {
+type ToastVariant = NonNullable<VariantProps<typeof toastVariants>["variant"]>
+
+const VARIANT_ICON: Record<ToastVariant, React.ReactNode> = {
   success: <CheckCircle2 className="mt-px size-4 shrink-0" aria-hidden />,
   destructive: <TriangleAlert className="mt-px size-4 shrink-0" aria-hidden />,
   warning: <TriangleAlert className="mt-px size-4 shrink-0" aria-hidden />,
@@ -59,7 +61,7 @@ const Toast = React.forwardRef<
   React.ComponentRef<typeof ToastPrimitives.Root>,
   React.ComponentPropsWithoutRef<typeof ToastPrimitives.Root> & VariantProps<typeof toastVariants>
 >(({ className, variant, children, ...props }, ref) => {
-  const icon = VARIANT_ICON[variant ?? "default"] ?? VARIANT_ICON["default"]
+  const icon = VARIANT_ICON[variant ?? "default"]
   return (
     <ToastPrimitives.Root
       ref={ref}

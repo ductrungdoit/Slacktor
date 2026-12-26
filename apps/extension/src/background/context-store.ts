@@ -1,10 +1,13 @@
 import {
+  MAX_SUMMARY_CHARS,
   normalizeSlackMessageId,
   type RawSlackMessage,
+  SAME_LANGUAGE_SENTINEL,
   type ThreadContextMessage,
   type ThreadContextPlan,
 } from "../shared/types"
 import { SLACKTOR_DB_VERSION } from "../shared/version"
+import { writeLog } from "./log-store"
 import type { SummarizeContextOptions } from "./summary-service"
 
 type StoredContextMessage = RawSlackMessage & {
@@ -56,6 +59,7 @@ const CLEANUP_INTERVAL_MS = 10 * 60 * 1000
 const CLEANUP_WRITE_INTERVAL = 100
 let writesSinceCleanup = 0
 let lastCleanupAt = 0
+let summaryEpoch = 0
 const summaryRefreshes = new Map<string, Promise<void>>()
 
 export async function saveContextMessage(
@@ -64,36 +68,40 @@ export async function saveContextMessage(
 ): Promise<void> {
   const database = await openDatabase()
   const id = messageKey(message)
-  const existing = await getEntry<StoredContextMessage>(database, id)
-  const preserveExistingTranslation =
-    existing && existing.sourceText === message.sourceText && !cachedTranslation
   const validCachedTranslation =
     cachedTranslation &&
     cachedTranslation.translation &&
-    cachedTranslation.translation !== "__SLKT_SAME_LANG__"
+    cachedTranslation.translation !== SAME_LANGUAGE_SENTINEL
       ? cachedTranslation
       : undefined
+  const observedAt = Date.now()
 
-  const entry: StoredContextMessage = {
-    ...message,
-    id,
-    channelKey: getChannelKey(message) ?? existing?.channelKey,
-    threadKey: getThreadKey(message) ?? existing?.threadKey,
-    timestampValue:
-      parseSlackTimestampValue(message.timestamp ?? message.messageId) ?? existing?.timestampValue,
-    translatedText: validCachedTranslation
-      ? validCachedTranslation.translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
-      : preserveExistingTranslation
-        ? existing.translatedText
-        : undefined,
-    translatedLanguage: validCachedTranslation
-      ? validCachedTranslation.targetLanguage.trim()
-      : preserveExistingTranslation
-        ? existing.translatedLanguage
-        : undefined,
-    observedAt: Date.now(),
-  }
-  await transaction(database, "readwrite", (store) => store.put(entry))
+  const entry = await readModifyWriteEntry<StoredContextMessage>(database, id, (existing) => {
+    const preserveExistingTranslation =
+      existing && existing.sourceText === message.sourceText && !cachedTranslation
+    return {
+      ...message,
+      id,
+      channelKey: getChannelKey(message) ?? existing?.channelKey,
+      threadKey: getThreadKey(message) ?? existing?.threadKey,
+      timestampValue:
+        parseSlackTimestampValue(message.timestamp ?? message.messageId) ??
+        existing?.timestampValue,
+      translatedText: validCachedTranslation
+        ? validCachedTranslation.translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
+        : preserveExistingTranslation
+          ? existing.translatedText
+          : undefined,
+      translatedLanguage: validCachedTranslation
+        ? validCachedTranslation.targetLanguage.trim()
+        : preserveExistingTranslation
+          ? existing.translatedLanguage
+          : undefined,
+      observedAt,
+    }
+  })
+
+  if (!entry) return
 
   const activityScopeKey = entry.threadKey ?? entry.channelKey
   if (activityScopeKey) {
@@ -124,37 +132,40 @@ export async function saveContextMessageTranslation(
   translation: string,
   targetLanguage: string,
 ): Promise<void> {
-  if (!translation || translation === "__SLKT_SAME_LANG__") return
+  if (!translation || translation === SAME_LANGUAGE_SENTINEL) return
   try {
     const database = await openDatabase()
     const id = messageKey(message)
-    const existing = await getEntry<StoredContextMessage>(database, id)
     const truncated = translation.slice(0, MAX_TRANSLATED_CONTEXT_CHARS)
     const normalizedLang = targetLanguage.trim()
-    if (existing) {
-      if (existing.translatedText === truncated && existing.translatedLanguage === normalizedLang) {
-        return
-      }
-      await transaction(database, "readwrite", (store) =>
-        store.put({
+    await readModifyWriteEntry<StoredContextMessage>(database, id, (existing) => {
+      if (existing) {
+        if (existing.sourceText !== message.sourceText) {
+          return undefined
+        }
+        if (
+          existing.translatedText === truncated &&
+          existing.translatedLanguage === normalizedLang
+        ) {
+          return undefined
+        }
+        return {
           ...existing,
           translatedText: truncated,
           translatedLanguage: normalizedLang,
-        }),
-      )
-      return
-    }
-    const entry: StoredContextMessage = {
-      ...message,
-      id,
-      channelKey: getChannelKey(message),
-      threadKey: getThreadKey(message),
-      timestampValue: parseSlackTimestampValue(message.timestamp ?? message.messageId),
-      translatedText: truncated,
-      translatedLanguage: normalizedLang,
-      observedAt: Date.now(),
-    }
-    await transaction(database, "readwrite", (store) => store.put(entry))
+        }
+      }
+      return {
+        ...message,
+        id,
+        channelKey: getChannelKey(message),
+        threadKey: getThreadKey(message),
+        timestampValue: parseSlackTimestampValue(message.timestamp ?? message.messageId),
+        translatedText: truncated,
+        translatedLanguage: normalizedLang,
+        observedAt: Date.now(),
+      }
+    })
   } catch {
     // Best-effort bilingual context update must never fail translation flow.
   }
@@ -298,7 +309,7 @@ async function buildScopedThreadPlan(
 
   return {
     scopeType: "thread",
-    summary: saved?.summary,
+    summary: capSummaryText(saved?.summary),
     rootMessage,
     channelBridgeMessages:
       channelBridgeMessages && channelBridgeMessages.length > 0 ? channelBridgeMessages : undefined,
@@ -363,7 +374,7 @@ async function buildScopedChannelPlan(
 
   return {
     scopeType: "channel",
-    summary: saved?.summary,
+    summary: capSummaryText(saved?.summary),
     recentMessages: recent,
   }
 }
@@ -473,10 +484,12 @@ function scheduleSummaryRefresh(params: {
     summarize,
   } = params
   if (summaryRefreshes.has(scopeKey)) return
+  const epoch = summaryEpoch
 
   const refresh = summarize(messagesToSummarize, { previousSummary, scopeType })
-    .then((summary) =>
-      saveThreadSummary({
+    .then((summary) => {
+      if (epoch !== summaryEpoch) return
+      return saveThreadSummary({
         threadKey: scopeKey,
         scopeType,
         summary,
@@ -484,10 +497,25 @@ function scheduleSummaryRefresh(params: {
         summarizedUpToTs,
         summarizedCount,
         updatedAt: Date.now(),
-      }),
-    )
-    .catch(() => {
+      })
+    })
+    .catch((error: unknown) => {
       // Recent raw context remains available when a summary request fails.
+      const errorName = error instanceof Error ? error.name : "UnknownError"
+      const safeMessage =
+        error instanceof Error && error.name === "LocalGuardError"
+          ? error.message
+          : "Background thread summary refresh failed"
+      void writeLog({
+        level: "error",
+        scope: "summary",
+        message: safeMessage,
+        details: {
+          scopeType,
+          stage: "summary-refresh",
+          errorName,
+        },
+      })
     })
     .finally(() => summaryRefreshes.delete(scopeKey))
   summaryRefreshes.set(scopeKey, refresh)
@@ -498,7 +526,9 @@ export async function getAllThreadMessages(
   existingDb?: IDBDatabase,
 ): Promise<StoredContextMessage[]> {
   const threadKey = getThreadKey(target)
-  if (!threadKey || !target.timestamp) return []
+  if (!threadKey || parseSlackTimestampValue(target.timestamp ?? target.messageId) === undefined) {
+    return []
+  }
 
   const database = existingDb ?? (await openDatabase())
   const [indexedByRange, root] = await Promise.all([
@@ -524,13 +554,23 @@ export async function getAllThreadMessages(
   const seenIds = new Set<string>()
   return [...(root ? [root] : []), ...replies]
     .filter((message) => {
-      if (normalizeSlackMessageId(message.messageId) === targetNormalizedId || !message.timestamp)
+      if (normalizeSlackMessageId(message.messageId) === targetNormalizedId) return false
+      if (
+        message.timestampValue === undefined &&
+        parseSlackTimestampValue(message.timestamp ?? message.messageId) === undefined
+      ) {
         return false
+      }
       if (seenIds.has(message.id)) return false
       seenIds.add(message.id)
       return true
     })
-    .sort((left, right) => compareSlackTimestamp(left.timestamp!, right.timestamp!))
+    .sort((left, right) =>
+      compareSlackTimestamp(
+        left.timestamp ?? normalizeSlackMessageId(left.messageId),
+        right.timestamp ?? normalizeSlackMessageId(right.messageId),
+      ),
+    )
 }
 
 export async function getCausalChannelMessages(
@@ -633,10 +673,22 @@ export async function getThreadSummary(
   return getEntryFromStore<StoredThreadSummary>(database, SUMMARY_STORE_NAME, scopeKey)
 }
 
+function capSummaryText(summary: string | undefined): string | undefined {
+  const trimmed = summary?.trim()
+  if (!trimmed) return undefined
+  return trimmed.length > MAX_SUMMARY_CHARS
+    ? trimmed.slice(0, MAX_SUMMARY_CHARS).trim() || undefined
+    : trimmed
+}
+
 export async function saveThreadSummary(summary: StoredThreadSummary): Promise<void> {
+  const cappedSummary = capSummaryText(summary.summary) ?? ""
   const database = await openDatabase()
   await transactionForStore(database, SUMMARY_STORE_NAME, "readwrite", (store) =>
-    store.put(summary),
+    store.put({
+      ...summary,
+      summary: cappedSummary,
+    }),
   )
 }
 
@@ -839,7 +891,9 @@ function parseSlackTimestampValue(value: string | undefined): number | undefined
 }
 
 function compareSlackTimestamp(left: string, right: string): number {
-  return Number.parseFloat(left) - Number.parseFloat(right)
+  const leftVal = parseSlackTimestampValue(left) ?? 0
+  const rightVal = parseSlackTimestampValue(right) ?? 0
+  return leftVal - rightVal
 }
 
 function toThreadContextMessage(
@@ -933,6 +987,7 @@ export function upgradeSlacktorDatabase(request: IDBOpenDBRequest): void {
 }
 
 export async function clearContextStore(): Promise<void> {
+  summaryEpoch += 1
   const database = await openDatabase()
   await Promise.all([
     transactionForStore(database, STORE_NAME, "readwrite", (store) => store.clear()),
@@ -941,16 +996,83 @@ export async function clearContextStore(): Promise<void> {
 }
 
 export async function clearThreadSummaries(): Promise<void> {
+  summaryEpoch += 1
   const database = await openDatabase()
   await transactionForStore(database, SUMMARY_STORE_NAME, "readwrite", (store) => store.clear())
 }
 
+let databasePromise: Promise<IDBDatabase> | undefined
+
 export function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (databasePromise) return databasePromise
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, SLACKTOR_DB_VERSION)
-    request.onerror = () => reject(request.error)
+    request.onerror = () => {
+      if (databasePromise === opening) databasePromise = undefined
+      reject(request.error)
+    }
     request.onupgradeneeded = () => upgradeSlacktorDatabase(request)
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      const db = request.result
+      db.onversionchange = () => {
+        db.close()
+        if (databasePromise === opening) databasePromise = undefined
+      }
+      db.onclose = () => {
+        if (databasePromise === opening) databasePromise = undefined
+      }
+      resolve(db)
+    }
+  })
+  databasePromise = opening
+  return opening
+}
+
+export function runStoreRequest<T>(
+  database: IDBDatabase,
+  storeName: string,
+  mode: IDBTransactionMode,
+  operation: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(storeName, mode)
+    const request = operation(tx.objectStore(storeName))
+    if (mode === "readwrite") {
+      let resultValue: T
+      request.onsuccess = () => {
+        resultValue = request.result
+      }
+      request.onerror = () => reject(request.error)
+      tx.oncomplete = () => resolve(resultValue)
+      tx.onerror = () => reject(tx.error ?? request.error)
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"))
+    } else {
+      request.onerror = () => reject(request.error)
+      request.onsuccess = () => resolve(request.result)
+    }
+  })
+}
+
+export function runWriteTransaction<T = void>(
+  database: IDBDatabase,
+  storeName: string,
+  work: (
+    store: IDBObjectStore,
+    setResult: (value: T) => void,
+  ) => Pick<IDBRequest, "onerror" | "error"> | void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(storeName, "readwrite")
+    let resultValue = undefined as T
+    const request = work(tx.objectStore(storeName), (value) => {
+      resultValue = value
+    })
+    if (request) {
+      request.onerror = () => reject(request.error)
+    }
+    tx.oncomplete = () => resolve(resultValue)
+    tx.onerror = () => reject(tx.error ?? request?.error)
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"))
   })
 }
 
@@ -959,11 +1081,7 @@ function transaction<T>(
   mode: IDBTransactionMode,
   operation: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const request = operation(database.transaction(STORE_NAME, mode).objectStore(STORE_NAME))
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result)
-  })
+  return runStoreRequest(database, STORE_NAME, mode, operation)
 }
 
 function transactionForStore<T>(
@@ -972,18 +1090,30 @@ function transactionForStore<T>(
   mode: IDBTransactionMode,
   operation: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const request = operation(database.transaction(storeName, mode).objectStore(storeName))
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result)
-  })
+  return runStoreRequest(database, storeName, mode, operation)
 }
 
 function getEntry<T>(database: IDBDatabase, key: IDBValidKey): Promise<T | undefined> {
-  return new Promise((resolve, reject) => {
-    const request = database.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(key)
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result as T | undefined)
+  return runStoreRequest(database, STORE_NAME, "readonly", (store) => store.get(key)) as Promise<
+    T | undefined
+  >
+}
+
+function readModifyWriteEntry<T>(
+  database: IDBDatabase,
+  key: IDBValidKey,
+  transform: (existing: T | undefined) => T | undefined,
+): Promise<T | undefined> {
+  return runWriteTransaction<T | undefined>(database, STORE_NAME, (store, setResult) => {
+    const getRequest = store.get(key)
+    getRequest.onsuccess = () => {
+      const next = transform(getRequest.result as T | undefined)
+      setResult(next)
+      if (next !== undefined) {
+        store.put(next)
+      }
+    }
+    return getRequest
   })
 }
 
@@ -992,23 +1122,15 @@ function getEntryFromStore<T>(
   storeName: string,
   key: IDBValidKey,
 ): Promise<T | undefined> {
-  return new Promise((resolve, reject) => {
-    const request = database.transaction(storeName, "readonly").objectStore(storeName).get(key)
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result as T | undefined)
-  })
+  return runStoreRequest(database, storeName, "readonly", (store) => store.get(key)) as Promise<
+    T | undefined
+  >
 }
 
 function getByIndex<T>(database: IDBDatabase, indexName: string, key: IDBValidKey): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    const request = database
-      .transaction(STORE_NAME, "readonly")
-      .objectStore(STORE_NAME)
-      .index(indexName)
-      .getAll(key)
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result as T[])
-  })
+  return runStoreRequest(database, STORE_NAME, "readonly", (store) =>
+    store.index(indexName).getAll(key),
+  ) as Promise<T[]>
 }
 
 function getByIndexRange<T>(
@@ -1016,15 +1138,9 @@ function getByIndexRange<T>(
   indexName: string,
   range: IDBKeyRange,
 ): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    const request = database
-      .transaction(STORE_NAME, "readonly")
-      .objectStore(STORE_NAME)
-      .index(indexName)
-      .getAll(range)
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result as T[])
-  })
+  return runStoreRequest(database, STORE_NAME, "readonly", (store) =>
+    store.index(indexName).getAll(range),
+  ) as Promise<T[]>
 }
 
 async function refreshRootActivity(
@@ -1034,9 +1150,9 @@ async function refreshRootActivity(
 ): Promise<void> {
   if (!message.threadRootTs) return
   const rootKey = messageKey({ ...message, messageId: message.threadRootTs })
-  const root = await getEntry<StoredContextMessage>(database, rootKey)
-  if (!root) return
-  await transaction(database, "readwrite", (store) => store.put({ ...root, observedAt }))
+  await readModifyWriteEntry<StoredContextMessage>(database, rootKey, (root) =>
+    root ? { ...root, observedAt } : undefined,
+  )
 }
 
 async function cleanupInactiveContext(
@@ -1047,14 +1163,11 @@ async function cleanupInactiveContext(
     const cutoff = Date.now() - CONTEXT_RETENTION_MS
     const expiredScopeKeys = new Set<string>()
 
-    await new Promise<void>((resolve, reject) => {
-      const tx = database.transaction(THREAD_STORE_NAME, "readwrite")
-      const store = tx.objectStore(THREAD_STORE_NAME)
+    await runWriteTransaction(database, THREAD_STORE_NAME, (store) => {
       const hasIndex = store.indexNames.contains("byLastActivityAt")
       const request = hasIndex
         ? store.index("byLastActivityAt").openCursor(IDBKeyRange.upperBound(cutoff))
         : store.openCursor()
-      request.onerror = () => reject(request.error)
       request.onsuccess = () => {
         const cursor = request.result
         if (cursor) {
@@ -1064,33 +1177,25 @@ async function cleanupInactiveContext(
             cursor.delete()
           }
           cursor.continue()
-        } else {
-          resolve()
         }
       }
+      return request
     })
 
     if (expiredScopeKeys.size > 0) {
-      await new Promise<void>((resolve, reject) => {
-        const tx = database.transaction(SUMMARY_STORE_NAME, "readwrite")
-        const store = tx.objectStore(SUMMARY_STORE_NAME)
+      await runWriteTransaction(database, SUMMARY_STORE_NAME, (store) => {
         for (const scopeKey of expiredScopeKeys) {
           store.delete(scopeKey)
         }
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error)
       })
     }
 
     // Delete messages older than retention cutoff using byObservedAt index
-    await new Promise<void>((resolve, reject) => {
-      const tx = database.transaction(STORE_NAME, "readwrite")
-      const store = tx.objectStore(STORE_NAME)
+    await runWriteTransaction(database, STORE_NAME, (store) => {
       const hasIndex = store.indexNames.contains("byObservedAt")
       const request = hasIndex
         ? store.index("byObservedAt").openCursor(IDBKeyRange.upperBound(cutoff))
         : store.openCursor()
-      request.onerror = () => reject(request.error)
       request.onsuccess = () => {
         const cursor = request.result
         if (cursor) {
@@ -1102,10 +1207,9 @@ async function cleanupInactiveContext(
             cursor.delete()
           }
           cursor.continue()
-        } else {
-          resolve()
         }
       }
+      return request
     })
 
     // Enforce per-channel ring-buffer cap on activeChannelKey
@@ -1121,14 +1225,10 @@ async function cleanupInactiveContext(
           0,
           standaloneChannelMessages.length - MAX_CHANNEL_STORED_MESSAGES,
         )
-        await new Promise<void>((resolve, reject) => {
-          const tx = database.transaction(STORE_NAME, "readwrite")
-          const store = tx.objectStore(STORE_NAME)
+        await runWriteTransaction(database, STORE_NAME, (store) => {
           for (const item of excess) {
             store.delete(item.id)
           }
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => reject(tx.error)
         })
       }
     }
@@ -1138,9 +1238,5 @@ async function cleanupInactiveContext(
 }
 
 function getAll<T>(database: IDBDatabase, storeName: string): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    const request = database.transaction(storeName, "readonly").objectStore(storeName).getAll()
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result as T[])
-  })
+  return runStoreRequest(database, storeName, "readonly", (store) => store.getAll()) as Promise<T[]>
 }

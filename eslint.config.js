@@ -8,7 +8,16 @@ import tseslint from "typescript-eslint"
 
 export default defineConfig(
   {
-    ignores: ["dist/**", "release/**", "node_modules/**", "public/**", "store-assets/**"],
+    ignores: [
+      "dist/**",
+      "release/**",
+      "node_modules/**",
+      "public/**",
+      "store-assets/**",
+      "coverage/**",
+      ".agents/**",
+      ".claude/**",
+    ],
   },
   js.configs.recommended,
   tseslint.configs.recommended,

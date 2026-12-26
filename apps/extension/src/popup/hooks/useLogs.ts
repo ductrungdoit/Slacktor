@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react"
 
 import type { SlacktorLogEntry } from "../../background/log-store"
+import type { SimpleResponse } from "../../shared/messages"
 import { sendExtensionMessage } from "../lib/messaging"
 
 export function useLogs() {
@@ -12,7 +13,10 @@ export function useLogs() {
   }, [])
 
   const clear = useCallback(async (): Promise<void> => {
-    await sendExtensionMessage({ type: "clear-logs" })
+    const response = await sendExtensionMessage<SimpleResponse>({ type: "clear-logs" })
+    if (!response?.ok) {
+      throw new Error(response?.error ?? "Could not clear logs.")
+    }
     await refresh()
   }, [refresh])
 

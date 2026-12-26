@@ -11,7 +11,7 @@ import {
 } from "lucide-react"
 
 import { SlackMessagePreview } from "../components/SlackMessagePreview"
-import { getPageHref, SITE_PAGES } from "../pages"
+import { getPageHref, SITE_PAGES_BY_ID } from "../pages"
 
 type Feature = {
   icon: LucideIcon
@@ -60,12 +60,12 @@ const FEATURES: Feature[] = [
 
 const SETUP_STEPS = [
   "Install Slacktor in Chrome or another Chromium browser.",
-  "Open the popup, review the data disclosure, and add your AI endpoint, model and API key.",
+  "Open the popup, accept the data disclosure, and save your AI endpoint, model and API key in Settings > Provider (Enable Slacktor turns on automatically in Settings > App).",
   "Open Slack in the browser. New messages are translated as they arrive, or on demand per message.",
 ]
 
 export function HomePage() {
-  const privacyPage = SITE_PAGES.find((page) => page.id === "privacy-policy")
+  const privacyPage = SITE_PAGES_BY_ID["privacy-policy"]
 
   return (
     <>
@@ -85,11 +85,9 @@ export function HomePage() {
                 See how to set it up
               </a>
             </Button>
-            {privacyPage ? (
-              <Button asChild size="lg" variant="outline">
-                <a href={getPageHref(privacyPage)}>Read the privacy policy</a>
-              </Button>
-            ) : null}
+            <Button asChild size="lg" variant="outline">
+              <a href={getPageHref(privacyPage)}>Read the privacy policy</a>
+            </Button>
           </div>
           <p className="text-muted-foreground mt-5 text-sm">
             Free to use, with the source code on GitHub. Works in Chrome, Edge, Brave and other

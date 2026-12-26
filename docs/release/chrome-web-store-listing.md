@@ -22,8 +22,8 @@ Key features:
 - Up to 10 concurrent Slack translation requests with queue progress and retry.
 - Local seven-day translation cache and 30-day inactive thread-context retention.
 - Filters for system, app, bot, automated, and deleted messages.
-- Quick Translator that translates text to a chosen language and back to your
-  Settings language for verification.
+- Quick Translator that translates text to a chosen language and back to a
+  second language you choose for verification.
 - Translate button in the Slack message box that translates your draft, shows a
   back translation, and lets you copy or apply the result.
 - User-controlled endpoint, model, API key, history, logs, cache, and request
@@ -72,8 +72,8 @@ provider.
 - Authentication information: user-provided AI API key is stored locally.
 - Website content: Slack message text is read and may be transmitted to the
   configured AI endpoint.
-- Personal communications and user-generated content: Slack messages and Quick
-  Translator input are processed for translation.
+- Personal communications and user-generated content: Slack messages, Slack
+  message box drafts, and Quick Translator input are processed for translation.
 
 Data use: app functionality only. No advertising, sale, profiling, or
 developer-operated server collection.
@@ -83,11 +83,12 @@ developer-operated server collection.
 1. Install the extension and open the popup.
 2. Accept the Slack data disclosure.
 3. Open Settings > Provider, configure an OpenAI-compatible HTTPS endpoint, API
-   key, and model, then click Test provider.
+   key, and model, then click Test provider (this saves the provider and turns
+   on Enable Slacktor in Settings > App).
 4. Open `https://app.slack.com/` with a Slack account containing messages.
-5. In Settings > App, turn on Auto-translate member messages, or use the
-   per-message translation icon.
+5. In Settings > App, confirm Enable Slacktor and Auto-translate member messages
+   are turned on, or use the per-message translation icon.
 6. Confirm translations appear below eligible user messages. Bot, app, system,
    automated, and deleted messages are excluded.
 7. Use Quick Translator in the popup to translate arbitrary text to Japanese and
-   back to English.
+   back to a second language (Vietnamese by default).

@@ -3,7 +3,7 @@ export type QuickHistoryEntry = {
   source: string
   /** Source translated into `targetLanguage`. */
   translation: string
-  /** `translation` translated back into `backTranslationLanguage` (the Settings language). */
+  /** `translation` translated back into `backTranslationLanguage`. */
   backTranslation: string
   /** Absent on entries saved before languages were recorded. */
   targetLanguage?: string

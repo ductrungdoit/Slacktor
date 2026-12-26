@@ -27,6 +27,7 @@ import { useProviderStatus } from "@/hooks/useProviderStatus"
 import { useQuickTranslator } from "@/hooks/useQuickTranslator"
 import { useSlackStats } from "@/hooks/useSlackStats"
 import { useThemeMode } from "@/hooks/useThemeMode"
+import { toast } from "@/hooks/useToast"
 
 type TabKey = "quick" | "history" | "settings"
 
@@ -36,11 +37,10 @@ export function App() {
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [pendingTab, setPendingTab] = useState<TabKey | null>(null)
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false)
-  const [focusTargetLanguage, setFocusTargetLanguage] = useState(false)
   const settingsResetRef = useRef<(() => void) | undefined>(undefined)
 
   const provider = useProviderSettings()
-  const status = useProviderStatus(provider.configured)
+  const status = useProviderStatus(provider.savedConfigured)
   const slackStats = useSlackStats()
   const quick = useQuickTranslator()
   const logs = useLogs()
@@ -58,8 +58,10 @@ export function App() {
   }
 
   const handleDiscardAndSwitch = () => {
-    // Reset the form to its last-saved state, then navigate.
+    // Reset the form and draft to their last-saved state, then navigate.
+    provider.resetDraft()
     settingsResetRef.current?.()
+    setSettingsDirty(false)
     if (pendingTab) setActiveTab(pendingTab)
     setPendingTab(null)
     setDiscardDialogOpen(false)
@@ -86,7 +88,13 @@ export function App() {
         <Header
           status={status}
           showTranslations={provider.draft.showTranslations}
-          onToggleShowTranslations={(next) => void provider.setShowTranslations(next)}
+          onToggleShowTranslations={(next) =>
+            void provider.setShowTranslations(next).catch((error: unknown) => {
+              toast.error(
+                error instanceof Error ? error.message : "Could not update translation visibility.",
+              )
+            })
+          }
           onOpenLogs={() => setLogsOpen(true)}
           hasProviderError={status.state === "error"}
         />
@@ -114,14 +122,7 @@ export function App() {
           </div>
 
           <TabsContent value="quick" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <QuickTranslateTab
-              quick={quick}
-              settingsLanguage={provider.savedTargetLanguage}
-              onOpenSettings={() => {
-                setFocusTargetLanguage(true)
-                handleTabChange("settings")
-              }}
-            />
+            <QuickTranslateTab quick={quick} />
           </TabsContent>
           <TabsContent value="history" className="mt-0 min-h-0 flex-1 overflow-y-auto">
             <HistoryTab
@@ -137,14 +138,15 @@ export function App() {
           <TabsContent value="settings" className="mt-0 min-h-0 flex-1 overflow-y-auto">
             <SettingsTab
               provider={provider}
-              quickLanguages={{ targetLanguage: quick.targetLanguage }}
-              onImportQuickLanguages={(next) => quick.setTargetLanguage(next.targetLanguage)}
+              quickLanguages={{
+                targetLanguage: quick.targetLanguage,
+                backTranslationLanguage: quick.backTranslationLanguage,
+              }}
+              onImportQuickLanguages={quick.setLanguages}
               themeMode={themeMode}
               onThemeModeChange={setThemeMode}
               onDirtyChange={setSettingsDirty}
               resetRef={settingsResetRef}
-              focusTargetLanguage={focusTargetLanguage}
-              onTargetLanguageFocused={() => setFocusTargetLanguage(false)}
             />
           </TabsContent>
         </Tabs>
@@ -171,7 +173,11 @@ export function App() {
       <LogsDialog open={logsOpen} onOpenChange={setLogsOpen} logsState={logs} />
       <PrivacyConsentDialog
         open={provider.loaded && !provider.draft.privacyConsent}
-        onAccept={() => void provider.acceptPrivacyConsent()}
+        onAccept={() =>
+          void provider.acceptPrivacyConsent().catch((error: unknown) => {
+            toast.error(error instanceof Error ? error.message : "Could not save privacy consent.")
+          })
+        }
       />
       <Toaster />
     </TooltipProvider>

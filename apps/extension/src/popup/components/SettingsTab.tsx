@@ -13,6 +13,7 @@ import {
 } from "@/components/ProviderSettingsPanel"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { useProviderSettings } from "@/hooks/useProviderSettings"
+import type { QuickTranslatorLanguages } from "@/lib/config-transfer"
 import type { ThemeMode } from "@/lib/theme-mode"
 
 import type { ProviderSettings } from "../../shared/settings"
@@ -26,17 +27,14 @@ const PANEL_HINTS: Record<SettingsPanelKey, string> = {
 
 type SettingsTabProps = {
   provider: ReturnType<typeof useProviderSettings>
-  quickLanguages: { targetLanguage: string }
-  onImportQuickLanguages: (next: { targetLanguage: string }) => void
+  quickLanguages: QuickTranslatorLanguages
+  onImportQuickLanguages: (next: QuickTranslatorLanguages) => void
   themeMode: ThemeMode
   onThemeModeChange: (mode: ThemeMode) => Promise<void>
   /** Called whenever the provider form dirty state changes — lets App.tsx guard tab navigation. */
   onDirtyChange?: (isDirty: boolean) => void
   /** Pass a ref; SettingsTab will populate `.current` with a reset function. */
   resetRef?: React.RefObject<(() => void) | undefined>
-  /** When true, switch to Provider and scroll to the Translate to field, then call `onTargetLanguageFocused`. */
-  focusTargetLanguage?: boolean
-  onTargetLanguageFocused?: () => void
 }
 
 export function SettingsTab({
@@ -47,14 +45,12 @@ export function SettingsTab({
   onThemeModeChange,
   onDirtyChange,
   resetRef,
-  focusTargetLanguage,
-  onTargetLanguageFocused,
 }: SettingsTabProps) {
   const [panel, setPanel] = useState<SettingsPanelKey>("provider")
 
   const form = useForm<ProviderFormValues>({
     resolver: zodResolver(providerSettingsSchema),
-    defaultValues: toProviderFormValues(provider.draft),
+    defaultValues: toProviderFormValues(provider.saved),
   })
   const isDirty = form.formState.isDirty
 
@@ -67,21 +63,8 @@ export function SettingsTab({
   }, [isDirty, onDirtyChange])
 
   useEffect(() => {
-    if (resetRef) resetRef.current = () => form.reset()
-  })
-
-  useEffect(() => {
-    if (!focusTargetLanguage) return
-    setPanel("provider")
-    // Wait for the Provider panel to become visible before scrolling to the field.
-    const frame = requestAnimationFrame(() => {
-      const field = document.getElementById("target-language")
-      field?.scrollIntoView({ behavior: "smooth", block: "center" })
-      field?.focus({ preventScroll: true })
-      onTargetLanguageFocused?.()
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [focusTargetLanguage, onTargetLanguageFocused])
+    if (resetRef) resetRef.current = () => form.reset(toProviderFormValues(provider.saved))
+  }, [resetRef, form, provider.saved])
 
   return (
     <Tabs

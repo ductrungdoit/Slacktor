@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import {
   DEFAULT_PROVIDER_SETTINGS,
@@ -7,7 +7,7 @@ import {
   saveProviderSettings,
 } from "../../shared/settings"
 import { sendExtensionMessage } from "../lib/messaging"
-import { requestProviderPermission } from "../lib/permissions"
+import { requestProviderPermission, revokeStaleProviderPermissions } from "../lib/permissions"
 
 function hasProviderConnection(settings: ProviderSettings): boolean {
   return Boolean(settings.baseUrl.trim() && settings.model.trim() && settings.apiKey.trim())
@@ -15,54 +15,117 @@ function hasProviderConnection(settings: ProviderSettings): boolean {
 
 export function useProviderSettings() {
   const [draft, setDraft] = useState<ProviderSettings>(DEFAULT_PROVIDER_SETTINGS)
+  const [saved, setSaved] = useState<ProviderSettings>(DEFAULT_PROVIDER_SETTINGS)
   const [loaded, setLoaded] = useState(false)
-  const [savedConfigured, setSavedConfigured] = useState(false)
-  // Language last persisted in Settings. Unlike draft.targetLanguage it ignores
-  // unsaved form edits, so the Quick tab reflects what the background uses.
-  const [savedTargetLanguage, setSavedTargetLanguage] = useState(
-    DEFAULT_PROVIDER_SETTINGS.targetLanguage,
-  )
+  const draftRef = useRef<ProviderSettings>(DEFAULT_PROVIDER_SETTINGS)
+  const savedRef = useRef<ProviderSettings>(DEFAULT_PROVIDER_SETTINGS)
+  const mountedRef = useRef(true)
+  const mutationQueueRef = useRef<Promise<void>>(Promise.resolve())
 
-  useEffect(() => {
-    void getProviderSettings().then((settings) => {
-      setDraft(settings)
-      setSavedConfigured(hasProviderConnection(settings))
-      setSavedTargetLanguage(settings.targetLanguage)
-      setLoaded(true)
-    })
+  const configured = hasProviderConnection(draft)
+  const savedConfigured = hasProviderConnection(saved)
+
+  const enqueueMutation = useCallback(<T>(task: () => Promise<T>): Promise<T> => {
+    const run = mutationQueueRef.current.then(task)
+    mutationQueueRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }, [])
 
   const updateDraft = useCallback((patch: Partial<ProviderSettings>) => {
-    setDraft((current) => ({ ...current, ...patch }))
+    const next = { ...draftRef.current, ...patch }
+    draftRef.current = next
+    setDraft(next)
+  }, [])
+
+  const resetDraft = useCallback(() => {
+    draftRef.current = savedRef.current
+    setDraft(savedRef.current)
   }, [])
 
   /** Saves the provider draft: endpoint, model, API key, target language and
    * custom prompt. Requests the AI endpoint host permission first. */
-  const save = useCallback(async (): Promise<ProviderSettings> => {
-    const next = { ...draft }
-    next.baseUrl = next.baseUrl.trim()
-    next.apiKey = next.apiKey.trim()
-    next.model = next.model.trim()
-    next.targetLanguage = next.targetLanguage.trim()
-    next.customPrompt = next.customPrompt.trim()
-    if (!next.baseUrl || !next.apiKey || !next.model || !next.targetLanguage) {
-      throw new Error("Enter endpoint, model, API key, and target language first.")
-    }
-    await requestProviderPermission(next.baseUrl)
-    await saveProviderSettings(next)
-    setDraft(next)
-    setSavedConfigured(true)
-    setSavedTargetLanguage(next.targetLanguage)
-    await sendExtensionMessage({ type: "set-extension-enabled", enabled: next.extensionEnabled })
-    return next
-  }, [draft])
+  const save = useCallback(
+    async (overrides?: Partial<ProviderSettings>): Promise<ProviderSettings> => {
+      const source = { ...draftRef.current, ...overrides }
+      const baseUrl = source.baseUrl.trim()
+      const apiKey = source.apiKey.trim()
+      const model = source.model.trim()
+      const targetLanguage = source.targetLanguage.trim()
+      const customPrompt = source.customPrompt.trim()
+      if (!baseUrl || !apiKey || !model || !targetLanguage) {
+        throw new Error("Enter endpoint, model, API key, and target language first.")
+      }
+      await requestProviderPermission(baseUrl)
+      return enqueueMutation(async () => {
+        const current = await getProviderSettings()
+        const prevEnabled = current.extensionEnabled
+        const prevBaseUrl = current.baseUrl
+        const next: ProviderSettings = {
+          ...current,
+          baseUrl,
+          apiKey,
+          model,
+          targetLanguage,
+          customPrompt,
+          extensionEnabled:
+            overrides?.extensionEnabled !== undefined
+              ? overrides.extensionEnabled
+              : hasProviderConnection(current)
+                ? current.extensionEnabled
+                : true,
+          ...(overrides?.autoTranslate !== undefined
+            ? { autoTranslate: overrides.autoTranslate }
+            : {}),
+          ...(overrides?.showTranslations !== undefined
+            ? { showTranslations: overrides.showTranslations }
+            : {}),
+          ...(overrides?.privacyConsent !== undefined
+            ? { privacyConsent: overrides.privacyConsent }
+            : {}),
+        }
+        await saveProviderSettings(next)
+        if (prevBaseUrl !== next.baseUrl) {
+          await revokeStaleProviderPermissions(next.baseUrl)
+        }
+        savedRef.current = next
+        draftRef.current = next
+        if (mountedRef.current) {
+          setSaved(next)
+          setDraft(next)
+        }
+        if (prevEnabled !== next.extensionEnabled) {
+          await sendExtensionMessage({
+            type: "set-extension-enabled",
+            enabled: next.extensionEnabled,
+          })
+        }
+        if (current.showTranslations !== next.showTranslations) {
+          await sendExtensionMessage({
+            type: "set-translation-visibility",
+            visible: next.showTranslations,
+          })
+        }
+        return next
+      })
+    },
+    [enqueueMutation],
+  )
 
-  const testProvider = useCallback(async (): Promise<void> => {
-    const next = {
-      ...draft,
-      baseUrl: draft.baseUrl.trim(),
-      apiKey: draft.apiKey.trim(),
-      model: draft.model.trim(),
+  const testProvider = useCallback(async (overrides?: Partial<ProviderSettings>): Promise<void> => {
+    const source = { ...draftRef.current, ...overrides }
+    const next: ProviderSettings = {
+      ...source,
+      baseUrl: source.baseUrl.trim(),
+      apiKey: source.apiKey.trim(),
+      model: source.model.trim(),
+      targetLanguage: source.targetLanguage.trim(),
+      customPrompt: source.customPrompt.trim(),
+    }
+    if (!next.baseUrl || !next.apiKey || !next.model) {
+      throw new Error("Enter endpoint, model, and API key first.")
     }
     await requestProviderPermission(next.baseUrl)
     const response = await sendExtensionMessage<{ ok: boolean; error?: string }>({
@@ -70,44 +133,65 @@ export function useProviderSettings() {
       settings: next,
     })
     if (!response?.ok) throw new Error(response?.error ?? "Provider test failed.")
-    await saveProviderSettings(next)
-    setDraft(next)
-    setSavedConfigured(hasProviderConnection(next))
-    setSavedTargetLanguage(next.targetLanguage)
-  }, [draft])
+  }, [])
+
+  const updateStoredFlag = useCallback(
+    async <K extends "extensionEnabled" | "showTranslations" | "autoTranslate" | "privacyConsent">(
+      key: K,
+      value: ProviderSettings[K],
+      message?:
+        | { type: "set-extension-enabled"; enabled: boolean }
+        | { type: "set-translation-visibility"; visible: boolean },
+    ): Promise<void> => {
+      await enqueueMutation(async () => {
+        const current = await getProviderSettings()
+        const next: ProviderSettings = { ...current, [key]: value }
+        await saveProviderSettings(next)
+        savedRef.current = next
+        draftRef.current = { ...draftRef.current, [key]: value }
+        if (mountedRef.current) {
+          setSaved(next)
+          setDraft(draftRef.current)
+        }
+        if (message) {
+          await sendExtensionMessage(message)
+        }
+      })
+    },
+    [enqueueMutation],
+  )
 
   /** Persists immediately and notifies the background so open Slack tabs react
    * without waiting for the "Save configuration" submit. */
-  const setExtensionEnabled = useCallback(async (enabled: boolean): Promise<void> => {
-    const current = await getProviderSettings()
-    const next = { ...current, extensionEnabled: enabled }
-    await saveProviderSettings(next)
-    setDraft((draftState) => ({ ...draftState, extensionEnabled: enabled }))
-    await sendExtensionMessage({ type: "set-extension-enabled", enabled })
-  }, [])
+  const setExtensionEnabled = useCallback(
+    (enabled: boolean): Promise<void> =>
+      updateStoredFlag("extensionEnabled", enabled, {
+        type: "set-extension-enabled",
+        enabled,
+      }),
+    [updateStoredFlag],
+  )
 
-  const setShowTranslations = useCallback(async (visible: boolean): Promise<void> => {
-    const current = await getProviderSettings()
-    const next = { ...current, showTranslations: visible }
-    await saveProviderSettings(next)
-    setDraft((draftState) => ({ ...draftState, showTranslations: visible }))
-    await sendExtensionMessage({ type: "set-translation-visibility", visible })
-  }, [])
+  const setShowTranslations = useCallback(
+    (visible: boolean): Promise<void> =>
+      updateStoredFlag("showTranslations", visible, {
+        type: "set-translation-visibility",
+        visible,
+      }),
+    [updateStoredFlag],
+  )
 
   /** Persists immediately. The background watches storage and tells open Slack
    * tabs to reload their public settings. */
-  const setAutoTranslate = useCallback(async (enabled: boolean): Promise<void> => {
-    const current = await getProviderSettings()
-    await saveProviderSettings({ ...current, autoTranslate: enabled })
-    setDraft((draftState) => ({ ...draftState, autoTranslate: enabled }))
-  }, [])
+  const setAutoTranslate = useCallback(
+    (enabled: boolean): Promise<void> => updateStoredFlag("autoTranslate", enabled),
+    [updateStoredFlag],
+  )
 
-  const acceptPrivacyConsent = useCallback(async (): Promise<void> => {
-    const current = await getProviderSettings()
-    const next = { ...current, privacyConsent: true }
-    await saveProviderSettings(next)
-    setDraft((draftState) => ({ ...draftState, privacyConsent: true }))
-  }, [])
+  const acceptPrivacyConsent = useCallback(
+    (): Promise<void> => updateStoredFlag("privacyConsent", true),
+    [updateStoredFlag],
+  )
 
   const clearTranslationCache = useCallback(async (): Promise<void> => {
     const response = await sendExtensionMessage<{ ok: boolean }>({
@@ -116,28 +200,69 @@ export function useProviderSettings() {
     if (!response?.ok) throw new Error("Could not clear the translation cache.")
   }, [])
 
-  const importSettings = useCallback(async (next: ProviderSettings): Promise<void> => {
-    if (next.baseUrl) await requestProviderPermission(next.baseUrl)
-    await saveProviderSettings(next)
-    setDraft(next)
-    setSavedConfigured(hasProviderConnection(next))
-    setSavedTargetLanguage(next.targetLanguage)
-    await sendExtensionMessage({ type: "set-extension-enabled", enabled: next.extensionEnabled })
-    await sendExtensionMessage({
-      type: "set-translation-visibility",
-      visible: next.showTranslations,
-    })
-  }, [])
+  const importSettings = useCallback(
+    async (imported: ProviderSettings): Promise<ProviderSettings> => {
+      if (imported.baseUrl) await requestProviderPermission(imported.baseUrl)
+      return enqueueMutation(async () => {
+        const current = await getProviderSettings()
+        const next: ProviderSettings = {
+          ...imported,
+          extensionEnabled: hasProviderConnection(imported) ? imported.extensionEnabled : false,
+          privacyConsent: current.privacyConsent,
+        }
+        await saveProviderSettings(next)
+        await revokeStaleProviderPermissions(next.baseUrl)
+        savedRef.current = next
+        draftRef.current = next
+        if (mountedRef.current) {
+          setSaved(next)
+          setDraft(next)
+        }
+        if (current.extensionEnabled !== next.extensionEnabled) {
+          await sendExtensionMessage({
+            type: "set-extension-enabled",
+            enabled: next.extensionEnabled,
+          })
+        }
+        if (current.showTranslations !== next.showTranslations) {
+          await sendExtensionMessage({
+            type: "set-translation-visibility",
+            visible: next.showTranslations,
+          })
+        }
+        return next
+      })
+    },
+    [enqueueMutation],
+  )
 
-  const configured = hasProviderConnection(draft)
+  useEffect(() => {
+    mountedRef.current = true
+    void enqueueMutation(async () => {
+      const settings = await getProviderSettings()
+      if (!mountedRef.current) return
+      savedRef.current = settings
+      draftRef.current = settings
+      setSaved(settings)
+      setDraft(settings)
+      setLoaded(true)
+    }).catch(() => {
+      if (!mountedRef.current) return
+      setLoaded(true)
+    })
+    return () => {
+      mountedRef.current = false
+    }
+  }, [enqueueMutation])
 
   return {
     draft,
+    saved,
     loaded,
     configured,
     savedConfigured,
-    savedTargetLanguage,
     updateDraft,
+    resetDraft,
     save,
     testProvider,
     setExtensionEnabled,

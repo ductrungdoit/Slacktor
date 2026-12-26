@@ -1,9 +1,13 @@
-import { DEFAULT_QUICK_TARGET_LANGUAGE } from "../shared/languages"
+import {
+  DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE,
+  DEFAULT_QUICK_TARGET_LANGUAGE,
+} from "../shared/languages"
 import type { ComposerTranslateRequest } from "../shared/messages"
 import { QUICK_UI_KEY } from "../shared/quick-history"
 import { getProviderSettings } from "../shared/settings"
 import type { RawSlackMessage, ThreadContextPlan } from "../shared/types"
 import { buildThreadContextPlan } from "./context-store"
+import { LocalGuardError } from "./errors"
 import { writeLog } from "./log-store"
 import { appendQuickHistory } from "./quick-history-store"
 import { quickTranslate } from "./quick-translation-service"
@@ -22,18 +26,23 @@ export async function composerTranslate(
   signal: AbortSignal,
 ): Promise<ComposerTranslateResult> {
   const settings = await getProviderSettings()
-  if (!settings.extensionEnabled) throw new Error("Slacktor is disabled.")
+  if (!settings.extensionEnabled) throw new LocalGuardError("Slacktor is disabled.")
   if (!settings.privacyConsent) {
-    throw new Error("Accept the privacy notice in the Slacktor popup first.")
+    throw new LocalGuardError("Accept the privacy notice in the Slacktor popup first.")
   }
   const text = request.text.trim()
-  if (!text) throw new Error("Write a message first.")
+  if (!text) throw new LocalGuardError("Write a message first.")
 
-  const targetLanguage = await getQuickTargetLanguage()
+  const { targetLanguage, backTranslationLanguage } = await getQuickLanguages(
+    settings.targetLanguage,
+  )
   const context = request.thread
     ? await loadThreadContext(request.thread, targetLanguage)
     : undefined
-  const result = await quickTranslate(text, targetLanguage, { context, signal })
+  const result = await quickTranslate(text, targetLanguage, backTranslationLanguage, {
+    context,
+    signal,
+  })
 
   let historySaved = true
   try {
@@ -47,11 +56,14 @@ export async function composerTranslate(
   } catch (error) {
     historySaved = false
     // The translation is still valid. Never log message text.
-    await writeLog({
-      level: "error",
-      scope: "quick-translation",
-      message: error instanceof Error ? error.message : "Could not save Quick history",
-    })
+    await writeLog(
+      {
+        level: "error",
+        scope: "quick-translation",
+        message: error instanceof Error ? error.message : "Could not save Quick history",
+      },
+      { apiKey: settings.apiKey },
+    )
   }
 
   return {
@@ -63,12 +75,22 @@ export async function composerTranslate(
   }
 }
 
-async function getQuickTargetLanguage(): Promise<string> {
+async function getQuickLanguages(
+  fallbackBackLanguage: string,
+): Promise<{ targetLanguage: string; backTranslationLanguage: string }> {
   const stored = await chrome.storage.local.get(QUICK_UI_KEY)
-  const language = stored[QUICK_UI_KEY]?.targetLanguage
-  return typeof language === "string" && language.trim()
-    ? language.trim()
-    : DEFAULT_QUICK_TARGET_LANGUAGE
+  const quickState = stored[QUICK_UI_KEY] as
+    { targetLanguage?: unknown; backTranslationLanguage?: unknown } | undefined
+  const targetLanguage =
+    typeof quickState?.targetLanguage === "string" && quickState.targetLanguage.trim()
+      ? quickState.targetLanguage.trim()
+      : DEFAULT_QUICK_TARGET_LANGUAGE
+  const backTranslationLanguage =
+    typeof quickState?.backTranslationLanguage === "string" &&
+    quickState.backTranslationLanguage.trim()
+      ? quickState.backTranslationLanguage.trim()
+      : fallbackBackLanguage.trim() || DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE
+  return { targetLanguage, backTranslationLanguage }
 }
 
 async function loadThreadContext(

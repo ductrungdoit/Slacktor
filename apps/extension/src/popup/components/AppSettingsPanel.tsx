@@ -10,7 +10,11 @@ import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import type { useProviderSettings } from "@/hooks/useProviderSettings"
 import { toast } from "@/hooks/useToast"
-import { buildConfigExport, parseImportedConfig } from "@/lib/config-transfer"
+import {
+  buildConfigExport,
+  parseImportedConfig,
+  type QuickTranslatorLanguages,
+} from "@/lib/config-transfer"
 import type { ThemeMode } from "@/lib/theme-mode"
 
 import { getProviderSettings, type ProviderSettings } from "../../shared/settings"
@@ -23,12 +27,10 @@ const THEME_OPTIONS: { value: ThemeMode; label: string; icon: LucideIcon }[] = [
   { value: "system", label: "System", icon: Monitor },
 ]
 
-type QuickLanguages = { targetLanguage: string }
-
 type AppSettingsPanelProps = {
   provider: ReturnType<typeof useProviderSettings>
-  quickLanguages: QuickLanguages
-  onImportQuickLanguages: (next: QuickLanguages) => void
+  quickLanguages: QuickTranslatorLanguages
+  onImportQuickLanguages: (next: QuickTranslatorLanguages) => void
   /** True while the Provider panel has unsaved edits. */
   providerDirty: boolean
   /** Lets the Provider form pick up imported values. */
@@ -129,9 +131,9 @@ export function AppSettingsPanel({
   const handleImportText = async (text: string) => {
     try {
       const config = parseImportedConfig(text)
-      await importSettings(config.providerSettings)
+      const savedSettings = await importSettings(config.providerSettings)
       onImportQuickLanguages(config.quickTranslator)
-      onProviderImported(config.providerSettings)
+      onProviderImported(savedSettings)
       toast.success("Configuration imported.")
     } catch (error) {
       showError(error, "Configuration transfer failed.")
@@ -140,18 +142,6 @@ export function AppSettingsPanel({
 
   const handleImportClipboard = async () => {
     try {
-      const permissionStatus = await navigator.permissions
-        .query({ name: "clipboard-read" as PermissionName })
-        .catch(() => null)
-
-      if (permissionStatus?.state === "denied") {
-        showError(
-          null,
-          "Clipboard access is blocked. Allow it in your browser's site settings, then try again.",
-        )
-        return
-      }
-
       const text = await navigator.clipboard.readText()
       await handleImportText(text)
     } catch (error) {
@@ -312,7 +302,12 @@ export function AppSettingsPanel({
             onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ""
-              if (file) void file.text().then(handleImportText)
+              if (file) {
+                void file
+                  .text()
+                  .then(handleImportText)
+                  .catch((error: unknown) => showError(error, "Could not read the selected file."))
+              }
             }}
           />
 

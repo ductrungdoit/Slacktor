@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -13,24 +14,89 @@ concurrency:
 
 jobs:
   check:
-    name: Build & Lint
+    name: Check, Lint, Test & Build
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
+      - name: Run type check
+        run: npm run check
+
       - name: Run lint
         run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Run unit tests
+        id: test
+        run: |
+          START_MS=$(node -e "console.log(Date.now())")
+          set +e
+          npm run test:coverage -- --coverage.reportOnFailure --reporter=default --reporter=json --outputFile.json=coverage/test-results.json
+          TEST_EXIT=$?
+          set -e
+          END_MS=$(node -e "console.log(Date.now())")
+          echo "duration_ms=$((END_MS - START_MS))" >> "$GITHUB_OUTPUT"
+          exit $TEST_EXIT
+
+      - name: Generate test report
+        if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DURATION_MS: ${{ steps.test.outputs.duration_ms }}
+        run: |
+          node scripts/format-test-report.mjs \
+            --results coverage/test-results.json \
+            --coverage coverage/coverage-summary.json \
+            --out coverage/pr-report.md
+          cat coverage/pr-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post test report comment
+        if: always() && github.event_name == 'pull_request' && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("node:fs")
+            if (!fs.existsSync("coverage/pr-report.md")) return
+            if (context.payload.pull_request?.head?.repo?.fork) {
+              core.notice("Skipping PR comment on fork pull request; see job summary for the test report.")
+              return
+            }
+            const body = fs.readFileSync("coverage/pr-report.md", "utf8")
+            const marker = "<!-- slacktor-unit-test-report -->"
+            const { owner, repo } = context.repo
+            const issue_number = context.issue.number
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              })
+              const existing = comments.find(
+                (c) => c.user?.type === "Bot" && typeof c.body === "string" && c.body.includes(marker),
+              )
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body })
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body })
+              }
+            } catch (error) {
+              core.warning(`Could not post PR test report comment: ${error.message}`)
+            }
 
       - name: Run build
         run: npm run build

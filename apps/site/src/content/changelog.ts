@@ -14,6 +14,42 @@ export type ChangelogRelease = {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "0.2.1",
+    summary:
+      "Rich formatting, footer placement, and a keyboard shortcut for Slack message box drafts, an independent back-translation language picker, more resilient translation, stronger security and log privacy, and wide reliability fixes.",
+    sections: [
+      {
+        title: "New",
+        items: [
+          "Keyboard shortcut (Ctrl+Q, or ⌃Q on macOS) to translate your draft directly from the Slack message box.",
+          "Independent Then translate back to language picker in Quick Translator, shared with the Slack message box translator and included in configuration export and import.",
+        ],
+      },
+      {
+        title: "Improved",
+        items: [
+          "The Translate button in the Slack message box now sits inline in the composer footer toolbar beside the Send button, with fallback placement when no footer row is available.",
+          "Slack message box translation preserves rich Slack formatting—bold, italic, strikethrough, inline code, code blocks, quotes, nested lists, links, mentions, and emojis—both in the popover preview and when applying back to Slack, while keeping editor undo history.",
+          "Single and oversized messages use a dedicated translation path with tighter batch size limits, automatic fallback to smaller requests when a batch fails, and clearer errors when a provider truncates output.",
+          "Saving a provider for the first time turns on Enable Slacktor automatically, while Test provider checks your current form values without overwriting saved settings.",
+          "Settings > Provider connects labels to inputs cleanly, trims whitespace before validating, reverts unsaved edits when discarded, preserves custom target languages, validates imported configurations, and revokes unused endpoint permissions when you switch providers.",
+          "Diagnostic logs record request metadata and failure status without raw provider response bodies, and redact API keys and bearer tokens from surfaced error messages.",
+          "Hardened provider requests and extension messaging with stricter endpoint URL validation, sender origin checks, disabled redirects/credentials on AI requests, and clearer prompt delimiters.",
+          "Quick Translator waits for saved state to load before enabling actions, debounces draft saves while guarding against edits during active translations, shows feedback if clipboard copying fails, and improves keyboard and reduced-motion accessibility across popup and Slack controls.",
+        ],
+      },
+      {
+        title: "Fixed",
+        items: [
+          "Applying a translation in the Slack message box preserves emojis and shortcodes, respects IME composition, and picks up thread-panel context accurately.",
+          "Retranslate visible messages, cache clearing, custom instruction updates, and shared in-flight requests no longer leave duplicate spinners or stale translations behind when Slack recycles message views, and disabling Slacktor aborts active requests immediately.",
+          "Bot, system, consecutive clustered messages, and message permalink previews are detected accurately without misclassifying message links as channels.",
+          "Quick Translator history stays in sync across popup edits, deletions, and Slack message box translations, matches target languages when reusing saved translations in Slack, and clipboard configuration import works reliably in the popup.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.0",
     summary:
       "Translate your Slack draft before sending it, a rebuilt popup with dark mode, rich Slack formatting in translations, smarter conversation context, and a documentation site.",

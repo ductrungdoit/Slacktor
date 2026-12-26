@@ -1,4 +1,17 @@
-import type { AuthorIdentity, RawSlackMessage } from "../shared/types"
+import {
+  collapseListBlankLines,
+  PLAIN_TEXT_BULLET_LINE_REGEX,
+  SLACK_FORMAT_MARKERS,
+  wrapCodeFence,
+  wrapInlineCode,
+  wrapInlineFormat,
+} from "../shared/slack-format"
+import { type AuthorIdentity, normalizeSlackMessageId, type RawSlackMessage } from "../shared/types"
+import {
+  getElementInlineFormatFlags,
+  getSlackListIndentLevel,
+  isOrderedListItem,
+} from "./slack-format-dom"
 
 // Slack does not publish stable DOM contracts. Keep all observed selectors here
 // so Milestone 1 changes remain isolated from the observer and renderer.
@@ -9,6 +22,21 @@ import type { AuthorIdentity, RawSlackMessage } from "../shared/types"
 export const SLACKTOR_TRANSLATION_ATTR = "data-slacktor-translation"
 export const SLACKTOR_ACTION_ATTR = "data-slacktor-translate-action"
 export const SLACKTOR_INJECTED_SELECTOR = `[${SLACKTOR_TRANSLATION_ATTR}], [${SLACKTOR_ACTION_ATTR}]`
+
+export const DEDICATED_THREAD_PANEL_SELECTOR = [
+  "[data-qa='thread_view']",
+  "[data-qa='threads_flexpane']",
+  "[data-qa='thread_flexpane']",
+  ".p-threads_flexpane",
+].join(", ")
+
+export const THREAD_PANEL_SELECTOR = [
+  DEDICATED_THREAD_PANEL_SELECTOR,
+  "[aria-label*='thread' i]",
+  ".p-flexpane",
+].join(", ")
+
+const MAIN_CHANNEL_PANE_SELECTOR = "[data-qa='message_pane'], .p-message_pane"
 
 // ============================================================================
 // Message Containers and Candidates
@@ -72,7 +100,6 @@ const CLASS_EXPAND_BUTTON = "c-rich_text_expand_button"
 const CLASS_MESSAGE_KIT_FILE = "c-message_kit__file"
 const CLASS_MESSAGE_KIT_REACTION_BAR = "c-message_kit__reaction_bar"
 const CLASS_MESSAGE_KIT_BLOCKS = "c-message_kit__blocks"
-const CLASS_MRKDWN_PRE = "c-mrkdwn__pre"
 const CLASS_MRKDWN_QUOTE = "c-mrkdwn__quote"
 const CLASS_LIST = "p-rich_text_list"
 const CLASS_CHECK_ICON = "p-rich_text_list__check_icon"
@@ -290,15 +317,39 @@ const THREAD_PANEL_ROUTE_REGEX = /\/thread\/[^/]+-(\d{10}\.\d{6})/
 // System Messages & Subtypes
 // ============================================================================
 const SYSTEM_SELECTOR = [
+  "[data-message-type='system']",
+  "[data-subtype='channel_join']",
+  "[data-subtype='channel_leave']",
+  "[data-subtype='channel_topic']",
+  "[data-subtype='channel_purpose']",
+  "[data-subtype='channel_name']",
+  "[data-subtype='group_join']",
+  "[data-subtype='group_leave']",
   "[data-qa='channel_join']",
   "[data-qa='channel_leave']",
+  "[data-qa='message_system']",
   DATE_DIVIDER_SELECTOR,
   "[data-qa='notification']",
   ".c-message__body--automated",
+  ".c-message_kit__message--automated",
   ".c-message_kit__tombstone",
   ".c-message_kit__tombstone__text",
+  ".c-message_kit__gutter__right--system",
   "[class*='systemMessage__']",
 ].join(", ")
+
+const SYSTEM_SUBTYPES = new Set([
+  "channel_archive",
+  "channel_join",
+  "channel_leave",
+  "channel_name",
+  "channel_purpose",
+  "channel_topic",
+  "group_join",
+  "group_leave",
+  "me_message",
+  "tombstone",
+])
 
 export function findMessageNodes(root: ParentNode = document): HTMLElement[] {
   // Slack's real message containers exist independently in the channel and
@@ -339,8 +390,9 @@ export function extractMessage(node: HTMLElement): RawSlackMessage | undefined {
   const conversationId = findConversationId(node)
   const threadRootTs =
     node.dataset.threadTs ??
+    node.dataset.threadRootTs ??
     extractThreadRootFromPermalink(node) ??
-    extractThreadRootFromCurrentPage(messageId)
+    (canUsePageThreadRouteFallback(node) ? extractThreadRootFromCurrentPage(messageId) : undefined)
   const clusterScopeKey =
     conversationId && threadRootTs ? `${conversationId}:${threadRootTs}` : conversationId
   const isSystem = isSystemMessageNode(node)
@@ -359,9 +411,10 @@ export function extractMessage(node: HTMLElement): RawSlackMessage | undefined {
 
   return {
     workspaceId:
-      typeof window !== "undefined"
+      node.dataset.workspaceId ??
+      (typeof window !== "undefined"
         ? window.location.pathname.match(WORKSPACE_CLIENT_ROUTE_REGEX)?.[1]
-        : undefined,
+        : undefined),
     conversationId,
     threadRootTs,
     messageId,
@@ -623,17 +676,6 @@ const LINE_BREAK_ELEMENTS = new Set([
   "UL",
 ])
 
-function wrapInline(text: string, marker: string): string {
-  const match = text.match(/^(\s*)([\s\S]*?)(\s*)$/)
-  const leading = match?.[1] ?? ""
-  const content = match?.[2] ?? ""
-  const trailing = match?.[3] ?? ""
-  if (!content) return text
-  return `${leading}${marker}${content}${marker}${trailing}`
-}
-
-const PLAIN_TEXT_BULLET_LINE_REGEX = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+\S/
-
 function hasPrecedingPlainBulletLine(node: HTMLElement): boolean {
   let listEl = node.closest<HTMLElement>(`ul, ol, .${CLASS_LIST}`)
   if (!listEl) return false
@@ -662,33 +704,10 @@ function hasPrecedingPlainBulletLine(node: HTMLElement): boolean {
   return Boolean(lastLine && PLAIN_TEXT_BULLET_LINE_REGEX.test(lastLine))
 }
 
-function resolveBaseListIndentLevel(node: HTMLElement): number {
-  if (node.dataset.stringifyIndent !== undefined) {
-    const val = Number.parseInt(node.dataset.stringifyIndent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  if (node.dataset.indent !== undefined) {
-    const val = Number.parseInt(node.dataset.indent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  const parent = node.parentElement
-  if (parent?.dataset.indent !== undefined) {
-    const val = Number.parseInt(parent.dataset.indent, 10)
-    if (!Number.isNaN(val) && val >= 0) return val
-  }
-  let depth = 0
-  let curr = node.parentElement
-  while (curr && !curr.classList.contains(CLASS_MESSAGE_KIT_BLOCKS) && curr !== document.body) {
-    if (curr.tagName === "UL" || curr.tagName === "OL" || curr.classList.contains(CLASS_LIST)) {
-      depth += 1
-    }
-    curr = curr.parentElement
-  }
-  return Math.max(0, depth - 1)
-}
-
 function getListIndentLevel(node: HTMLElement): number {
-  const baseIndent = resolveBaseListIndentLevel(node)
+  const baseIndent = getSlackListIndentLevel(node, (element) =>
+    element.classList.contains(CLASS_MESSAGE_KIT_BLOCKS),
+  )
   return hasPrecedingPlainBulletLine(node) ? baseIndent + 1 : baseIndent
 }
 
@@ -700,26 +719,34 @@ function getListItemPrefix(node: HTMLElement): string {
     return `${indentSpaces}${node.dataset.stringifyPrefix.trimStart()}`
   }
   const parent = node.parentElement
-  if (!parent) return `${indentSpaces}- `
-  const isOrdered =
-    parent.tagName === "OL" ||
-    parent.dataset.stringifyType === "ordered" ||
-    parent.dataset.stringifyType === "ordered-list"
-  if (isOrdered) {
+  if (!parent) return `${indentSpaces}${SLACK_FORMAT_MARKERS.bullet} `
+  if (isOrderedListItem(node)) {
     const siblings = Array.from(parent.children).filter((child) => child.tagName === "LI")
     const index = siblings.indexOf(node)
     const start = Number.parseInt(parent.getAttribute("start") ?? "1", 10)
     const num = (index >= 0 ? index : 0) + (Number.isNaN(start) ? 1 : start)
     return `${indentSpaces}${num}. `
   }
-  return `${indentSpaces}- `
+  return `${indentSpaces}${SLACK_FORMAT_MARKERS.bullet} `
 }
+
+const REAL_DIVIDER_SENTINEL = "\uE002DIVIDER\uE003"
 
 function escapeLeadingPlainQuotes(text: string): string {
   return text
     .split("\n")
     .map((line) => line.replace(/^([ \t\u00A0]*)(>+)/, "$1\\$2"))
     .join("\n")
+}
+
+function escapePlainDividerLines(text: string): string {
+  return text.replace(
+    /(`{3,})[\s\S]*?\1|(^|\n)([ \t\u00A0]*)(-{3,})([ \t\u00A0]*)(?=\n|$)/g,
+    (match, fence?: string, prefix?: string, indent?: string, dashes?: string, trail?: string) => {
+      if (fence) return match
+      return `${prefix ?? ""}${indent ?? ""}\\${dashes ?? ""}${trail ?? ""}`
+    },
+  )
 }
 
 function extractStructuredText(root: HTMLElement): string {
@@ -750,15 +777,17 @@ function extractStructuredText(root: HTMLElement): string {
     }
 
     if (node.tagName === "HR" || node.getAttribute("data-qa") === DATA_QA_RICH_TEXT_DIVIDER) {
-      return "\n---\n"
+      return `\n${REAL_DIVIDER_SENTINEL}\n`
     }
 
     if (
-      node.tagName === "BR" ||
       node.classList.contains(CLASS_MRKDWN_BR) ||
-      node.dataset.stringifyType === STRINGIFY_PARAGRAPH_BREAK ||
-      node.dataset.stringifyType === STRINGIFY_LINE_BREAK
+      node.dataset.stringifyType === STRINGIFY_PARAGRAPH_BREAK
     ) {
+      return "\n\n"
+    }
+
+    if (node.tagName === "BR" || node.dataset.stringifyType === STRINGIFY_LINE_BREAK) {
       return "\n"
     }
 
@@ -778,22 +807,7 @@ function extractStructuredText(root: HTMLElement): string {
     }
 
     const tagName = node.tagName
-    const isPre =
-      tagName === "PRE" ||
-      node.classList.contains(CLASS_MRKDWN_PRE) ||
-      node.dataset.stringifyType === "pre"
-    const isCode = !isPre && (tagName === "CODE" || node.dataset.stringifyType === "code")
-    const isBold = tagName === "B" || tagName === "STRONG" || node.dataset.stringifyType === "bold"
-    const isItalic = tagName === "I" || tagName === "EM" || node.dataset.stringifyType === "italic"
-    const isStrike =
-      tagName === "S" ||
-      tagName === "DEL" ||
-      tagName === "STRIKE" ||
-      node.dataset.stringifyType === "strike"
-    const isQuote =
-      tagName === "BLOCKQUOTE" ||
-      node.classList.contains(CLASS_MRKDWN_QUOTE) ||
-      node.dataset.stringifyType === "quote"
+    const { isPre, isCode, isBold, isItalic, isStrike, isQuote } = getElementInlineFormatFlags(node)
     const isListItem = tagName === "LI"
     const isClickable =
       tagName === "A" ||
@@ -815,8 +829,12 @@ function extractStructuredText(root: HTMLElement): string {
       return ""
     }
 
+    const isList = tagName === "UL" || tagName === "OL" || node.classList.contains(CLASS_LIST)
     let childrenText = ""
     for (const child of Array.from(node.childNodes)) {
+      if (isList && !insidePre && !insideCode && child instanceof Text && !child.data.trim()) {
+        continue
+      }
       childrenText += visit(
         child,
         insidePre || isPre,
@@ -825,34 +843,12 @@ function extractStructuredText(root: HTMLElement): string {
       )
     }
 
-    if (isPre) {
-      if (insidePre) return childrenText
-      return `\n\`\`\`\n${childrenText.trim()}\n\`\`\`\n`
+    let formatted = childrenText
+    const isSingleCodeSpan = (value: string): boolean => {
+      const trimmed = value.trim()
+      return trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")
     }
-    if (isCode && !insidePre && !insideCode) {
-      return wrapInline(childrenText, "`")
-    }
-    if (isBold && !insidePre && !insideCode) {
-      const trimmed = childrenText.trim()
-      if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
-        return childrenText
-      }
-      return wrapInline(childrenText, "*")
-    }
-    if (isItalic && !insidePre && !insideCode) {
-      const trimmed = childrenText.trim()
-      if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
-        return childrenText
-      }
-      return wrapInline(childrenText, "_")
-    }
-    if (isStrike && !insidePre && !insideCode) {
-      const trimmed = childrenText.trim()
-      if (trimmed.startsWith("`") && trimmed.endsWith("`") && !trimmed.slice(1, -1).includes("`")) {
-        return childrenText
-      }
-      return wrapInline(childrenText, "~")
-    }
+
     if (isClickable && !insidePre && !insideCode) {
       const href = node.getAttribute("href") ?? ""
       if (
@@ -863,70 +859,114 @@ function extractStructuredText(root: HTMLElement): string {
       ) {
         return ""
       }
-      if (node.classList.contains(CLASS_TIMESTAMP)) return childrenText
-
-      const trimmed = childrenText.trim()
-      const isChannel =
-        node.dataset.stringifyType === "channel" ||
-        node.classList.contains(CLASS_CHANNEL_NAME) ||
-        node.classList.contains(CLASS_MRKDWN_CHANNEL) ||
-        node.classList.contains(CLASS_INTERNAL_CHANNEL_LINK) ||
-        node.getAttribute("data-qa") === DATA_QA_CHANNEL_LINK ||
-        Boolean(node.getAttribute(ATTR_DATA_CHANNEL_ID)) ||
-        Boolean(node.getAttribute(ATTR_DATA_CHANNEL_NAME)) ||
-        href.includes("/archives/")
-      if (isChannel) {
-        const rawName = node.getAttribute(ATTR_DATA_CHANNEL_NAME) || trimmed
-        const cleanName = rawName.replace(/^[#@]/, "").trim()
-        return `[#${cleanName}](slack://channel)`
+      if (!node.classList.contains(CLASS_TIMESTAMP)) {
+        const trimmed = formatted.trim()
+        const hasChannelAttrs =
+          node.dataset.stringifyType === "channel" ||
+          node.classList.contains(CLASS_CHANNEL_NAME) ||
+          node.classList.contains(CLASS_MRKDWN_CHANNEL) ||
+          node.classList.contains(CLASS_INTERNAL_CHANNEL_LINK) ||
+          node.getAttribute("data-qa") === DATA_QA_CHANNEL_LINK ||
+          Boolean(node.getAttribute(ATTR_DATA_CHANNEL_ID)) ||
+          Boolean(node.getAttribute(ATTR_DATA_CHANNEL_NAME))
+        const isArchivesChannelLink =
+          href.includes("/archives/") &&
+          !PERMALINK_TS_REGEX.test(href) &&
+          !THREAD_TS_PARAM_REGEX.test(href) &&
+          trimmed.startsWith("#")
+        const isChannel = hasChannelAttrs || isArchivesChannelLink
+        if (isChannel) {
+          const rawName = node.getAttribute(ATTR_DATA_CHANNEL_NAME) || trimmed
+          const cleanName = rawName.replace(/^[#@]/, "").trim()
+          formatted = `[#${cleanName}](slack://channel)`
+        } else {
+          const isMention =
+            node.dataset.stringifyType === "mention" ||
+            node.classList.contains(CLASS_MEMBER_SLUG) ||
+            node.classList.contains(CLASS_USER_GROUP) ||
+            node.classList.contains(CLASS_BROADCAST) ||
+            href.includes("/team/") ||
+            href.includes("/user/") ||
+            href.startsWith("slack://user") ||
+            Boolean(node.getAttribute(ATTR_DATA_MEMBER_ID))
+          if (isMention) {
+            const mentionText = trimmed.startsWith("@") ? trimmed : `@${trimmed}`
+            formatted = `[${mentionText}](slack://mention)`
+          } else if (href.startsWith("mailto:")) {
+            const email = trimmed.replace(/^mailto:/i, "") || href.replace(/^mailto:/i, "")
+            formatted = `[${email}](slack://email)`
+          } else {
+            // Encode standard web links with a compact semantic protocol instead of
+            // full 200-character destination URLs to prevent token waste and translation leakage.
+            const linkText = trimmed || href
+            formatted = `[${linkText}](slack://link)`
+          }
+        }
       }
-
-      const isMention =
-        node.dataset.stringifyType === "mention" ||
-        node.classList.contains(CLASS_MEMBER_SLUG) ||
-        node.classList.contains(CLASS_USER_GROUP) ||
-        node.classList.contains(CLASS_BROADCAST) ||
-        href.includes("/team/") ||
-        href.includes("/user/") ||
-        href.startsWith("slack://user") ||
-        Boolean(node.getAttribute(ATTR_DATA_MEMBER_ID))
-      if (isMention) {
-        const mentionText = trimmed.startsWith("@") ? trimmed : `@${trimmed}`
-        return `[${mentionText}](slack://mention)`
-      }
-
-      if (href.startsWith("mailto:")) {
-        const email = trimmed.replace(/^mailto:/i, "") || href.replace(/^mailto:/i, "")
-        return `[${email}](slack://email)`
-      }
-
-      // Encode standard web links with a compact semantic protocol instead of
-      // full 200-character destination URLs to prevent token waste and translation leakage.
-      const linkText = trimmed || href
-      return `[${linkText}](slack://link)`
     }
+
+    if (isPre) {
+      if (insidePre) return formatted
+      return `\n${wrapCodeFence(formatted.trim())}\n`
+    }
+    if (isCode && !insidePre && !insideCode) {
+      return wrapInlineCode(formatted)
+    }
+
+    if (!insidePre && !insideCode) {
+      if (isBold && !isSingleCodeSpan(formatted)) {
+        formatted = wrapInlineFormat(formatted, SLACK_FORMAT_MARKERS.bold)
+      }
+      if (isItalic && !isSingleCodeSpan(formatted)) {
+        formatted = wrapInlineFormat(formatted, SLACK_FORMAT_MARKERS.italic)
+      }
+      if (isStrike && !isSingleCodeSpan(formatted)) {
+        formatted = wrapInlineFormat(formatted, SLACK_FORMAT_MARKERS.strike)
+      }
+    }
+
     if (isQuote) {
-      const quoted = childrenText
+      const rawQuoteLines = collapseListBlankLines(formatted.replace(/[ \t\u00A0]+\n/g, "\n"))
+        .replace(/^\n+|\n+$/g, "")
+        .replace(/\n{3,}/g, "\n\n")
         .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => (line.startsWith(">") ? `>${line}` : `> ${line}`))
+        .map((line) => (PLAIN_TEXT_BULLET_LINE_REGEX.test(line) ? line.trimEnd() : line.trim()))
+      while (rawQuoteLines.length > 0 && rawQuoteLines[0] === "") {
+        rawQuoteLines.shift()
+      }
+      while (rawQuoteLines.length > 0 && rawQuoteLines[rawQuoteLines.length - 1] === "") {
+        rawQuoteLines.pop()
+      }
+      const normalizedQuoteLines: string[] = []
+      for (const line of rawQuoteLines) {
+        if (line === "") {
+          if (
+            normalizedQuoteLines.length > 0 &&
+            normalizedQuoteLines[normalizedQuoteLines.length - 1] !== ""
+          ) {
+            normalizedQuoteLines.push("")
+          }
+          continue
+        }
+        normalizedQuoteLines.push(line)
+      }
+      const quoted = normalizedQuoteLines
+        .map((line) => (line === "" ? ">" : line.startsWith(">") ? `>${line}` : `> ${line}`))
         .join("\n")
-      return `\n${quoted}\n`
+      return quoted ? `\n${quoted}\n` : ""
     }
     if (isListItem) {
       const prefix = getListItemPrefix(node)
-      return `${prefix}${childrenText.trimStart()}\n`
+      return `${prefix}${formatted.trimStart()}\n`
     }
 
-    const isList = tagName === "UL" || tagName === "OL" || node.classList.contains(CLASS_LIST)
     if (isList) {
       const isNestedList = Boolean(node.parentElement?.closest(NESTED_LIST_PARENT_SELECTOR))
       if (isNestedList) {
-        const trimmed = childrenText.trimEnd()
+        const trimmed = formatted.trimEnd()
         return trimmed ? `\n${trimmed}` : ""
       }
-      const trimmed = childrenText.replace(/^\n+|\s+$/g, "")
+      const trimmed = formatted.replace(/^\n+|\s+$/g, "")
       return trimmed ? `\n${trimmed}\n` : ""
     }
 
@@ -935,7 +975,7 @@ function extractStructuredText(root: HTMLElement): string {
       node.getAttribute("data-qa") === DATA_QA_RICH_TEXT_HEADER ||
       (node !== root && node.classList.contains(CLASS_RICH_TEXT_SECTION))
     if (isBlock) {
-      let trimmed = childrenText.replace(/^\n+|\s+$/g, "")
+      let trimmed = formatted.replace(/^\n+|\s+$/g, "")
       const hasQuoteChild = Boolean(
         node.querySelector?.(`blockquote, .${CLASS_MRKDWN_QUOTE}, [data-stringify-type='quote']`),
       )
@@ -945,7 +985,7 @@ function extractStructuredText(root: HTMLElement): string {
       return trimmed ? `\n${trimmed}\n` : ""
     }
 
-    return childrenText
+    return formatted
   }
 
   const raw = visit(root)
@@ -953,19 +993,17 @@ function extractStructuredText(root: HTMLElement): string {
     root.querySelector?.(`blockquote, .${CLASS_MRKDWN_QUOTE}, [data-stringify-type='quote']`),
   )
   const textWithQuotes = !hasQuoteInRoot ? escapeLeadingPlainQuotes(raw) : raw
-  let collapsedLists = textWithQuotes
-    .replace(/[ \t\u00A0]+\n/g, "\n")
-    .replace(/\n[ \t\u00A0]+(?=\[|https?:\/\/)/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-  let prev = ""
-  while (prev !== collapsedLists) {
-    prev = collapsedLists
-    collapsedLists = collapsedLists.replace(
-      /((?:^|\n)[ \t]*(?:[-*+•]|\d+[.)])[ \t]+[^\n]*)\n\n+(?=[ \t]*(?:[-*+•]|\d+[.)])[ \t]+)/g,
-      "$1\n",
-    )
-  }
-  return stripEditedBadge(collapsedLists.replace(/^\n+|\s+$/g, ""))
+  const textWithEscapedDividers = escapePlainDividerLines(textWithQuotes).replaceAll(
+    REAL_DIVIDER_SENTINEL,
+    "---",
+  )
+  const normalizedLists = collapseListBlankLines(
+    textWithEscapedDividers
+      .replace(/[ \t\u00A0]+\n/g, "\n")
+      .replace(/\n[ \t\u00A0]+(?=\[|https?:\/\/)/g, "\n")
+      .replace(/\n{3,}/g, "\n\n"),
+  )
+  return stripEditedBadge(normalizedLists.replace(/^\n+|\s+$/g, ""))
 }
 
 export function getTranslationAnchor(node: HTMLElement): HTMLElement | undefined {
@@ -1021,6 +1059,18 @@ export function getSlackThemeProbeElement(): HTMLElement | undefined {
   )
 }
 
+function findHeaderPermalink(node: HTMLElement, selector: string): string | undefined {
+  for (const link of node.querySelectorAll<HTMLAnchorElement>(selector)) {
+    if (
+      !link.closest(THREAD_LINK_EXCLUDE_CONTAINERS_SELECTOR) &&
+      !link.closest(ATTACHMENT_SELECTOR)
+    ) {
+      return link.href
+    }
+  }
+  return undefined
+}
+
 function findMessageId(node: HTMLElement): string | undefined {
   const directId = node.dataset.messageId ?? node.dataset.ts
   if (directId) return directId
@@ -1029,7 +1079,7 @@ function findMessageId(node: HTMLElement): string | undefined {
   const nestedId = nested?.dataset.messageId ?? nested?.dataset.ts
   if (nestedId) return nestedId
 
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_MESSAGE_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_MESSAGE_SELECTOR)
   if (permalink) {
     const match = permalink.match(PERMALINK_TS_REGEX)
     if (match) return `${match[1]}.${match[2]}`
@@ -1039,7 +1089,7 @@ function findMessageId(node: HTMLElement): string | undefined {
 }
 
 function findMessageTimestamp(node: HTMLElement): string | undefined {
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_MESSAGE_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_MESSAGE_SELECTOR)
   if (permalink) {
     try {
       const match = new URL(permalink, window.location.origin).pathname.match(
@@ -1070,7 +1120,7 @@ function findConversationId(node: HTMLElement): string | undefined {
     .messageChannel
   if (blockChannel) return blockChannel
 
-  const permalink = node.querySelector<HTMLAnchorElement>(PERMALINK_ARCHIVES_SELECTOR)?.href
+  const permalink = findHeaderPermalink(node, PERMALINK_ARCHIVES_SELECTOR)
   if (permalink) {
     const archivesMatch = permalink.match(PERMALINK_ARCHIVES_CID_REGEX)
     if (archivesMatch) return archivesMatch[1]
@@ -1134,17 +1184,27 @@ function parseThreadTsFromHref(href: string): string | undefined {
   }
 }
 
+function canUsePageThreadRouteFallback(node: HTMLElement): boolean {
+  if (node.closest(DEDICATED_THREAD_PANEL_SELECTOR)) return true
+  if (node.closest(MAIN_CHANNEL_PANE_SELECTOR) || node.closest(THREAD_PANEL_SELECTOR)) return false
+  if (node.ownerDocument?.querySelector(DEDICATED_THREAD_PANEL_SELECTOR)) return false
+  return true
+}
+
 function extractThreadRootFromCurrentPage(messageId: string): string | undefined {
   try {
+    const normalizedMessageId = normalizeSlackMessageId(messageId)
     const url = new URL(window.location.href)
     const fromQuery = url.searchParams.get("thread_ts") ?? undefined
-    if (fromQuery && fromQuery !== messageId) return fromQuery
+    if (fromQuery && normalizeSlackMessageId(fromQuery) !== normalizedMessageId) return fromQuery
 
     // Slack's client thread panel commonly uses /thread/<channel>-<root-ts>.
     // This is a public navigation value and supplies a stable fallback when the
     // timestamp permalink of an individual reply omits thread_ts.
     const routeMatch = url.pathname.match(THREAD_PANEL_ROUTE_REGEX)
-    if (routeMatch?.[1] && routeMatch[1] !== messageId) return routeMatch[1]
+    if (routeMatch?.[1] && normalizeSlackMessageId(routeMatch[1]) !== normalizedMessageId) {
+      return routeMatch[1]
+    }
   } catch {
     // Keep the no-context fallback when Slack has an unexpected URL shape.
   }
@@ -1177,99 +1237,323 @@ function isIgnoredDisplayNode(node: HTMLElement): boolean {
   return false
 }
 
+function queryOutsideAttachments<T extends HTMLElement = HTMLElement>(
+  node: HTMLElement,
+  selector: string,
+): T | undefined {
+  for (const match of Array.from(node.querySelectorAll<T>(selector))) {
+    if (
+      !match.closest(EXCLUDED_ATTACHMENT_CONTAINERS_SELECTOR) &&
+      !match.closest(`[${SLACKTOR_TRANSLATION_ATTR}]`)
+    ) {
+      return match
+    }
+  }
+  return undefined
+}
+
 function isSystemMessageNode(node: HTMLElement): boolean {
-  if (node.matches(SYSTEM_SELECTOR) || node.querySelector(SYSTEM_SELECTOR)) return true
+  if (node.matches(SYSTEM_SELECTOR) || queryOutsideAttachments(node, SYSTEM_SELECTOR)) return true
+  if (node.dataset.messageType === "system") return true
+  if (node.dataset.subtype && SYSTEM_SUBTYPES.has(node.dataset.subtype)) return true
   const ariaLabel = node.getAttribute("aria-label")?.toLowerCase() ?? ""
   if (ariaLabel.includes("system message") || ariaLabel.includes("channel activity")) return true
   const qa = node.dataset.qa?.toLowerCase() ?? ""
   if (qa.includes("system") || qa.includes("notification")) return true
-  if (node.querySelector(AUTOMATED_MESSAGE_BODY_SELECTOR)) {
+  if (
+    queryOutsideAttachments(
+      node,
+      `${AUTOMATED_MESSAGE_BODY_SELECTOR}, .c-message_kit__message--automated`,
+    )
+  ) {
     return true
   }
   return false
 }
 
-function isAdjacentMessageNode(node: HTMLElement): boolean {
+export function isAdjacentMessageNode(node: HTMLElement): boolean {
   if (
-    node.querySelector(
+    queryOutsideAttachments(
+      node,
       `.c-message__sender, [data-qa='message_sender'], ${PARTICIPANT_SENDER_SELECTOR}`,
     )
   ) {
     return false
   }
-  if (node.querySelector(ADJACENT_MESSAGE_INDICATOR_SELECTOR)) return true
+  if (queryOutsideAttachments(node, ADJACENT_MESSAGE_INDICATOR_SELECTOR)) return true
   if (node.matches(".c-message--adjacent, [class*='conversationGrouped__']")) {
     return true
   }
   return false
 }
 
-function findPrecedingMessageNode(node: HTMLElement): HTMLElement | undefined {
+export function getMessageTimestampNumber(node: HTMLElement): number | undefined {
+  const tsStr = findMessageTimestamp(node)
+  if (!tsStr) return undefined
+  const ts = Number.parseFloat(tsStr)
+  return Number.isFinite(ts) ? ts : undefined
+}
+
+function parseInlineVerticalPositionPx(el: HTMLElement): number | undefined {
+  const top = el.style?.top
+  if (top) {
+    const parsed = Number.parseFloat(top)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  const transform = el.style?.transform
+  if (transform) {
+    const translate3d = transform.match(/translate3d\(\s*[^,]+,\s*([+-]?\d+(?:\.\d+)?)px/i)
+    if (translate3d) return Number.parseFloat(translate3d[1]!)
+    const translateY = transform.match(/translateY\(\s*([+-]?\d+(?:\.\d+)?)px/i)
+    if (translateY) return Number.parseFloat(translateY[1]!)
+  }
+  return undefined
+}
+
+function isDateDividerItem(item: HTMLElement): boolean {
+  return Boolean(
+    item.dataset.qa?.toLowerCase().includes(DATA_QA_DATE_DIVIDER) ||
+    item.querySelector(DATE_DIVIDER_SELECTOR),
+  )
+}
+
+function getMessageNodeFromItem(item: HTMLElement): HTMLElement | undefined {
+  if (item.matches(MESSAGE_CONTAINER_SELECTOR)) return item
+  const container = item.querySelector<HTMLElement>(MESSAGE_CONTAINER_SELECTOR)
+  if (container) return container
+  if (item.matches(FALLBACK_MESSAGE_SELECTOR)) return item
+  return item.querySelector<HTMLElement>(FALLBACK_MESSAGE_SELECTOR) ?? undefined
+}
+
+function findPrecedingMessageByTimestamp(
+  parent: HTMLElement,
+  node: HTMLElement,
+  nodeTs: number,
+): HTMLElement | undefined {
+  let bestNode: HTMLElement | undefined
+  let bestTs = -Infinity
+  for (const child of Array.from(parent.children)) {
+    if (!(child instanceof HTMLElement)) continue
+    const candidate = getMessageNodeFromItem(child)
+    if (!candidate || candidate === node) continue
+    const candidateTs = getMessageTimestampNumber(candidate)
+    if (candidateTs !== undefined && candidateTs < nodeTs && candidateTs > bestTs) {
+      bestTs = candidateTs
+      bestNode = candidate
+    }
+  }
+  return bestNode
+}
+
+function findPrecedingMessageInfo(node: HTMLElement): {
+  prev?: HTMLElement
+  blockedByTombstone: boolean
+} {
   const wrapper = node.closest<HTMLElement>(VIRTUAL_LIST_ITEM_SELECTOR) ?? node
+  const parent = wrapper.parentElement
+  const nodeTs = getMessageTimestampNumber(node)
+
+  // Slack's virtual list recycles .c-virtual_list__item DOM nodes out of
+  // chronological order and positions them visually via inline `top` or `translateY`.
+  if (parent && parseInlineVerticalPositionPx(wrapper) !== undefined) {
+    const ordered = Array.from(parent.children)
+      .filter((child): child is HTMLElement => child instanceof HTMLElement)
+      .map((item, domIndex) => ({ item, pos: parseInlineVerticalPositionPx(item), domIndex }))
+      .filter(
+        (entry): entry is { item: HTMLElement; pos: number; domIndex: number } =>
+          entry.pos !== undefined,
+      )
+      .sort((a, b) => a.pos - b.pos || a.domIndex - b.domIndex)
+
+    const currentIdx = ordered.findIndex((entry) => entry.item === wrapper)
+    if (currentIdx >= 0) {
+      for (let i = currentIdx - 1; i >= 0; i -= 1) {
+        const item = ordered[i]!.item
+        if (item.querySelector(TOMBSTONE_SELECTOR)) {
+          return { blockedByTombstone: true }
+        }
+        if (isDateDividerItem(item)) continue
+        const candidate = getMessageNodeFromItem(item)
+        if (!candidate || candidate === node) continue
+        const candidateTs = getMessageTimestampNumber(candidate)
+        if (nodeTs !== undefined && candidateTs !== undefined && candidateTs > nodeTs) {
+          continue
+        }
+        return { prev: candidate, blockedByTombstone: false }
+      }
+      return { blockedByTombstone: false }
+    }
+  }
 
   let current = wrapper.previousElementSibling
   while (current) {
     if (current instanceof HTMLElement) {
       if (current.querySelector(TOMBSTONE_SELECTOR)) {
-        break
+        return { blockedByTombstone: true }
       }
       // Skip date dividers while searching up an adjacent cluster
-      if (
-        current.dataset.qa?.toLowerCase().includes(DATA_QA_DATE_DIVIDER) ||
-        current.querySelector(DATE_DIVIDER_SELECTOR)
-      ) {
+      if (isDateDividerItem(current)) {
         current = current.previousElementSibling
         continue
       }
 
-      if (current.matches(MESSAGE_CONTAINER_SELECTOR)) return current
-      const container = current.querySelector<HTMLElement>(MESSAGE_CONTAINER_SELECTOR)
-      if (container) return container
-
-      if (current.matches(FALLBACK_MESSAGE_SELECTOR)) return current
-      const fallback = current.querySelector<HTMLElement>(FALLBACK_MESSAGE_SELECTOR)
-      if (fallback) return fallback
+      const candidate = getMessageNodeFromItem(current)
+      if (candidate) {
+        const candidateTs = getMessageTimestampNumber(candidate)
+        if (nodeTs !== undefined && candidateTs !== undefined && candidateTs > nodeTs && parent) {
+          return {
+            prev: findPrecedingMessageByTimestamp(parent, node, nodeTs),
+            blockedByTombstone: false,
+          }
+        }
+        return { prev: candidate, blockedByTombstone: false }
+      }
     }
     current = current.previousElementSibling
   }
-  return undefined
+
+  if (parent && nodeTs !== undefined) {
+    return {
+      prev: findPrecedingMessageByTimestamp(parent, node, nodeTs),
+      blockedByTombstone: false,
+    }
+  }
+  return { blockedByTombstone: false }
 }
 
-function findClusterRootMessageNode(node: HTMLElement): HTMLElement | undefined {
+function findClusterRootInfo(node: HTMLElement): {
+  root?: HTMLElement
+  blockedByTombstone: boolean
+} {
   let current: HTMLElement | undefined = node
   let depth = 0
   const maxDepth = 40
   while (current && isAdjacentMessageNode(current) && depth < maxDepth) {
-    const prev = findPrecedingMessageNode(current)
+    const { prev, blockedByTombstone } = findPrecedingMessageInfo(current)
+    if (blockedByTombstone) {
+      return { blockedByTombstone: true }
+    }
     if (!prev || prev === current) break
     current = prev
     depth++
   }
-  return current !== node ? current : undefined
+  return { root: current !== node ? current : undefined, blockedByTombstone: false }
 }
 
-// Cache the most recently resolved cluster author per conversation so that if Slack's
-// virtual list unmounts the top message of a long adjacent message run (>20-40 items),
-// subsequent adjacent messages in the same cluster still resolve their author & bot status.
-const lastKnownClusterByConversation = new Map<
-  string,
-  {
-    timestamp: number
-    author: AuthorIdentity
-    isBot: boolean
+export function findFollowingAdjacentMessages(rootNode: HTMLElement): HTMLElement[] {
+  const wrapper = rootNode.closest<HTMLElement>(VIRTUAL_LIST_ITEM_SELECTOR) ?? rootNode
+  const parent = wrapper.parentElement
+  if (!parent) return []
+  const rootTs = getMessageTimestampNumber(rootNode)
+
+  const orderedItems =
+    parseInlineVerticalPositionPx(wrapper) !== undefined
+      ? Array.from(parent.children)
+          .filter((child): child is HTMLElement => child instanceof HTMLElement)
+          .map((item, domIndex) => ({ item, pos: parseInlineVerticalPositionPx(item), domIndex }))
+          .filter(
+            (entry): entry is { item: HTMLElement; pos: number; domIndex: number } =>
+              entry.pos !== undefined,
+          )
+          .sort((a, b) => a.pos - b.pos || a.domIndex - b.domIndex)
+          .map((entry) => entry.item)
+      : Array.from(parent.children).filter(
+          (child): child is HTMLElement => child instanceof HTMLElement,
+        )
+
+  const rootIdx = orderedItems.indexOf(wrapper)
+  if (rootIdx < 0) return []
+
+  const following: HTMLElement[] = []
+  for (let i = rootIdx + 1; i < orderedItems.length; i += 1) {
+    const item = orderedItems[i]!
+    if (item.querySelector(TOMBSTONE_SELECTOR)) break
+    if (isDateDividerItem(item)) continue
+    const msg = getMessageNodeFromItem(item)
+    if (!msg) continue
+    if (!isAdjacentMessageNode(msg)) break
+    if (rootTs !== undefined) {
+      const msgTs = getMessageTimestampNumber(msg)
+      if (
+        msgTs !== undefined &&
+        (msgTs < rootTs || msgTs - rootTs > CLUSTER_CACHE_MAX_GAP_SECONDS)
+      ) {
+        break
+      }
+    }
+    following.push(msg)
   }
->()
+  return following
+}
+
+// Cache recent resolved cluster roots per conversation (sorted by timestamp) so that
+// if Slack's virtual list unmounts a cluster root or inspects other messages in between,
+// adjacent follow-up messages still resolve their exact author & bot status.
+type CachedClusterRoot = {
+  timestamp: number
+  author: AuthorIdentity
+  isBot: boolean
+}
+const clusterRootsByConversation = new Map<string, CachedClusterRoot[]>()
+const MAX_CLUSTER_ROOTS_PER_CONVERSATION = 50
 const CLUSTER_CACHE_MAX_GAP_SECONDS = 600
 
+function recordClusterRoot(
+  conversationId: string,
+  timestamp: number,
+  author: AuthorIdentity,
+  isBot: boolean,
+): void {
+  const existing = clusterRootsByConversation.get(conversationId) ?? []
+  const idx = existing.findIndex((entry) => Math.abs(entry.timestamp - timestamp) < 0.000001)
+  if (idx >= 0) {
+    existing[idx] = { timestamp, author, isBot }
+  } else {
+    existing.push({ timestamp, author, isBot })
+    existing.sort((a, b) => a.timestamp - b.timestamp)
+    if (existing.length > MAX_CLUSTER_ROOTS_PER_CONVERSATION) {
+      existing.splice(0, existing.length - MAX_CLUSTER_ROOTS_PER_CONVERSATION)
+    }
+  }
+  clusterRootsByConversation.delete(conversationId)
+  clusterRootsByConversation.set(conversationId, existing)
+  if (clusterRootsByConversation.size > 200) {
+    const oldestKey = clusterRootsByConversation.keys().next().value
+    if (oldestKey) clusterRootsByConversation.delete(oldestKey)
+  }
+}
+
+function findCachedClusterRoot(
+  conversationId: string | undefined,
+  timestampStr: string | undefined,
+): CachedClusterRoot | undefined {
+  if (!conversationId || !timestampStr) return undefined
+  const ts = Number.parseFloat(timestampStr)
+  if (!Number.isFinite(ts)) return undefined
+  const entries = clusterRootsByConversation.get(conversationId)
+  if (!entries || entries.length === 0) return undefined
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!
+    if (entry.timestamp <= ts) {
+      return ts - entry.timestamp <= CLUSTER_CACHE_MAX_GAP_SECONDS ? entry : undefined
+    }
+  }
+  return undefined
+}
+
 function isDirectBotNode(node: HTMLElement): boolean {
-  if (node.dataset.botId !== undefined) return true
-  if (node.querySelector(BOT_BADGE_SELECTOR)) return true
-  if (node.querySelector(BOT_AVATAR_SERVICE_SELECTOR)) return true
-  if (node.matches(SLACKBOT_DOM_SELECTOR) || node.querySelector(SLACKBOT_DOM_SELECTOR)) return true
+  if (node.dataset.botId !== undefined || node.dataset.subtype === "bot_message") return true
+  if (queryOutsideAttachments(node, "[data-subtype='bot_message']")) return true
+  if (queryOutsideAttachments(node, BOT_BADGE_SELECTOR)) return true
+  if (queryOutsideAttachments(node, BOT_AVATAR_SERVICE_SELECTOR)) return true
+  if (node.matches(SLACKBOT_DOM_SELECTOR) || queryOutsideAttachments(node, SLACKBOT_DOM_SELECTOR)) {
+    return true
+  }
 
   const senderId =
     node.dataset.memberId ??
-    node.querySelector<HTMLElement>(SENDER_DATA_SELECTOR)?.dataset.messageSender
+    node.dataset.userId ??
+    queryOutsideAttachments(node, SENDER_DATA_SELECTOR)?.dataset.messageSender
   if (senderId === SLACKBOT_MEMBER_ID || (senderId && BOT_ID_REGEX.test(senderId))) {
     return true
   }
@@ -1281,24 +1565,36 @@ function isBotNode(node: HTMLElement, conversationId?: string, timestampStr?: st
   if (isDirectBotNode(node)) return true
 
   if (isAdjacentMessageNode(node)) {
-    const root = findClusterRootMessageNode(node)
+    const { root, blockedByTombstone } = findClusterRootInfo(node)
+    if (blockedByTombstone) return false
     if (root && root !== node) {
-      return isBotNode(root, conversationId, timestampStr)
+      return isBotNode(root, conversationId, findMessageTimestamp(root) ?? timestampStr)
     }
-    if (conversationId && timestampStr) {
-      const ts = Number.parseFloat(timestampStr)
-      const cached = lastKnownClusterByConversation.get(conversationId)
-      if (
-        cached &&
-        Number.isFinite(ts) &&
-        Math.abs(ts - cached.timestamp) <= CLUSTER_CACHE_MAX_GAP_SECONDS
-      ) {
-        return cached.isBot
-      }
-    }
+    const cached = findCachedClusterRoot(conversationId, timestampStr)
+    if (cached) return cached.isBot
   }
 
   return false
+}
+
+function hasTranslatableDomText(container: HTMLElement, extraExcludeSelector?: string): boolean {
+  const clone = container.cloneNode(true) as HTMLElement
+  const excludeSelector = [
+    MENTION_SELECTOR,
+    EMOJI_SELECTOR,
+    LINK_SELECTOR,
+    IGNORED_TEXT_IN_SKIP_CHECK_SELECTOR,
+    MEDIA_AND_FILES_SELECTOR,
+    EDITED_LABEL_SELECTOR,
+    NON_CONTENT_CHROME_SELECTOR,
+    ...(extraExcludeSelector ? [extraExcludeSelector] : []),
+  ].join(", ")
+  for (const el of Array.from(clone.querySelectorAll(excludeSelector))) {
+    el.remove()
+  }
+  const remainingText = clone.textContent ?? ""
+  const remainingLetters = remainingText.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
+  return remainingLetters.length > 0
 }
 
 function getMessageSkipReason(
@@ -1319,51 +1615,52 @@ function getMessageSkipReason(
     return SKIP_REASON_EMPTY
   }
 
-  // If message has a forwarded message card, it contains forwarded content
-  const hasForwardedCard = Boolean(node.querySelector(FORWARDED_CARD_SELECTOR))
-  if (hasForwardedCard) {
+  // Inspect both main message text and forwarded/attachment cards in DOM to
+  // accurately detect mentions, emojis, and URLs without misclassifying card shares.
+  const textContainer = getMainTextNode(node)
+  const cardContentNodes: HTMLElement[] = []
+  for (const card of Array.from(
+    node.querySelectorAll<HTMLElement>(FORWARDED_AND_ATTACHMENTS_SELECTOR),
+  )) {
+    if (card.parentElement?.closest(FORWARDED_CARD_PARENT_CHECK_SELECTOR)) continue
+    const contentNode =
+      card.querySelector<HTMLElement>(FORWARDED_CONTENT_SELECTOR) ??
+      Array.from(card.querySelectorAll<HTMLElement>(RICH_TEXT_BLOCK_OR_SECTION_SELECTOR)).find(
+        (el) => !el.closest(FORWARDED_HEADER_SELECTOR),
+      )
+    if (contentNode) cardContentNodes.push(contentNode)
+  }
+
+  if (textContainer || cardContentNodes.length > 0) {
+    const mainHasLetters = textContainer ? hasTranslatableDomText(textContainer) : false
+    const cardHasLetters = cardContentNodes.some((cardNode) =>
+      hasTranslatableDomText(cardNode, FORWARDED_HEADER_SELECTOR),
+    )
+    if (!mainHasLetters && !cardHasLetters) {
+      return SKIP_REASON_NO_TEXT
+    }
     return undefined
   }
 
-  // Inspect the main message text element in DOM to accurately detect mentions, emojis, URLs
-  const textContainer = getMainTextNode(node)
-  if (textContainer) {
-    const clone = textContainer.cloneNode(true) as HTMLElement
-    const mentions = Array.from(clone.querySelectorAll(MENTION_SELECTOR))
-    const emojis = Array.from(clone.querySelectorAll(EMOJI_SELECTOR))
-    const links = Array.from(clone.querySelectorAll(LINK_SELECTOR))
-    const ignored = Array.from(clone.querySelectorAll(IGNORED_TEXT_IN_SKIP_CHECK_SELECTOR))
+  // Fallback regex check if neither main textContainer nor card contentNode is matched
+  const withoutSyntheticHeaders = trimmed.replace(/^>[ \t]*↳[^\n]*$/gm, "")
+  const noUrls = withoutSyntheticHeaders
+    .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|mailto:|slack:\/\/)[^\s)]+\)/g, "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .trim()
+  const noMentions = noUrls
+    .replace(/@[a-zA-Z0-9._-]+/g, "")
+    .replace(/#[a-zA-Z0-9._-]+/g, "")
+    .replace(/<![a-zA-Z0-9._-]+>/g, "")
+    .trim()
+  const noEmojis = noMentions
+    .replace(/:[a-zA-Z0-9_+:-]+:/g, "")
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .trim()
+  const remainingLetters = noEmojis.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
 
-    for (const el of [...mentions, ...emojis, ...links, ...ignored]) {
-      el.remove()
-    }
-
-    const remainingText = clone.textContent ?? ""
-    const remainingLetters = remainingText.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
-
-    if (remainingLetters.length === 0) {
-      return SKIP_REASON_NO_TEXT
-    }
-  } else {
-    // Fallback regex check if textContainer is absent
-    const noUrls = trimmed
-      .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|slack:\/\/)[^\s)]+\)/g, "")
-      .replace(/https?:\/\/\S+/gi, "")
-      .trim()
-    const noMentions = noUrls
-      .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(slack:\/\/mention\)/g, "")
-      .replace(/@[a-zA-Z0-9._-]+/g, "")
-      .replace(/<![a-zA-Z0-9._-]+>/g, "")
-      .trim()
-    const noEmojis = noMentions
-      .replace(/:[a-zA-Z0-9_+:-]+:/g, "")
-      .replace(/\p{Extended_Pictographic}/gu, "")
-      .trim()
-    const remainingLetters = noEmojis.replace(/[\s\p{P}\p{S}\p{N}]/gu, "").trim()
-
-    if (remainingLetters.length === 0) {
-      return SKIP_REASON_NO_TEXT
-    }
+  if (remainingLetters.length === 0) {
+    return SKIP_REASON_NO_TEXT
   }
 
   return undefined
@@ -1376,14 +1673,16 @@ function extractAuthor(
 ): AuthorIdentity {
   const memberId =
     node.dataset.memberId ??
-    node.querySelector<HTMLElement>(SENDER_DATA_SELECTOR)?.dataset.messageSender
+    node.dataset.userId ??
+    queryOutsideAttachments(node, SENDER_DATA_SELECTOR)?.dataset.messageSender
   const displayName =
-    node.querySelector<HTMLElement>(SENDER_QA_SELECTOR)?.dataset.stringifyText ??
-    node.querySelector<HTMLElement>("[data-qa='message_sender_name']")?.textContent?.trim() ??
-    node.querySelector<HTMLElement>(PARTICIPANT_SENDER_SELECTOR)?.textContent?.trim()
-  const serviceBotId = node
-    .querySelector<HTMLAnchorElement>(BOT_AVATAR_SERVICE_SELECTOR)
-    ?.href.match(/\/services\/([A-Z0-9]+)/)?.[1]
+    queryOutsideAttachments(node, SENDER_QA_SELECTOR)?.dataset.stringifyText ??
+    queryOutsideAttachments(node, "[data-qa='message_sender_name']")?.textContent?.trim() ??
+    queryOutsideAttachments(node, PARTICIPANT_SENDER_SELECTOR)?.textContent?.trim()
+  const serviceBotId = queryOutsideAttachments<HTMLAnchorElement>(
+    node,
+    BOT_AVATAR_SERVICE_SELECTOR,
+  )?.href.match(/\/services\/([A-Z0-9]+)/)?.[1]
 
   const resolvedMemberId = (memberId && memberId.trim()) || serviceBotId || displayName
   if (resolvedMemberId) {
@@ -1392,39 +1691,26 @@ function extractAuthor(
       memberId: resolvedMemberId,
       displayName: displayName || resolvedMemberId,
     }
-    if (conversationId && timestampStr) {
-      const ts = Number.parseFloat(timestampStr)
+    const effectiveTsStr = findMessageTimestamp(node) ?? timestampStr
+    if (conversationId && effectiveTsStr) {
+      const ts = Number.parseFloat(effectiveTsStr)
       if (Number.isFinite(ts)) {
-        lastKnownClusterByConversation.set(conversationId, {
-          timestamp: ts,
-          author: identity,
-          isBot: isDirectBotNode(node),
-        })
-        if (lastKnownClusterByConversation.size > 200) {
-          const oldestKey = lastKnownClusterByConversation.keys().next().value
-          if (oldestKey) lastKnownClusterByConversation.delete(oldestKey)
-        }
+        recordClusterRoot(conversationId, ts, identity, isDirectBotNode(node))
       }
     }
     return identity
   }
 
   if (isAdjacentMessageNode(node)) {
-    const root = findClusterRootMessageNode(node)
+    const { root, blockedByTombstone } = findClusterRootInfo(node)
+    if (blockedByTombstone) {
+      return { status: "unknown", reason: "not-present-in-dom" }
+    }
     if (root && root !== node) {
-      return extractAuthor(root, conversationId, timestampStr)
+      return extractAuthor(root, conversationId, findMessageTimestamp(root) ?? timestampStr)
     }
-    if (conversationId && timestampStr) {
-      const ts = Number.parseFloat(timestampStr)
-      const cached = lastKnownClusterByConversation.get(conversationId)
-      if (
-        cached &&
-        Number.isFinite(ts) &&
-        Math.abs(ts - cached.timestamp) <= CLUSTER_CACHE_MAX_GAP_SECONDS
-      ) {
-        return cached.author
-      }
-    }
+    const cached = findCachedClusterRoot(conversationId, timestampStr)
+    if (cached) return cached.author
   }
 
   return { status: "unknown", reason: "not-present-in-dom" }

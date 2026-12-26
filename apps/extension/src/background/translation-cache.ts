@@ -14,6 +14,8 @@ import {
   clearContextStore,
   clearThreadSummaries,
   openDatabase,
+  runStoreRequest,
+  runWriteTransaction,
   saveContextMessageTranslation,
 } from "./context-store"
 
@@ -26,12 +28,39 @@ type TranslationCacheEntry = {
 const STORE_NAME = "translations"
 const TRANSLATION_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
-export async function checkAndMigrateTranslationCache(): Promise<{
+export type MigrationResult = {
   cacheCleared: boolean
   contextCleared: boolean
   summariesCleared: boolean
   isVersionUpgrade: boolean
-}> {
+}
+
+let migrationPromise: Promise<MigrationResult> | undefined
+let initialMigrationDone = false
+
+export function checkAndMigrateTranslationCache(): Promise<MigrationResult> {
+  if (migrationPromise) return migrationPromise
+  const run = runTranslationCacheMigration().then(
+    (result) => {
+      initialMigrationDone = true
+      migrationPromise = undefined
+      return result
+    },
+    (error: unknown) => {
+      migrationPromise = undefined
+      throw error
+    },
+  )
+  migrationPromise = run
+  return run
+}
+
+export async function ensureCacheMigrated(): Promise<void> {
+  if (initialMigrationDone && !migrationPromise) return
+  await checkAndMigrateTranslationCache().catch(() => undefined)
+}
+
+async function runTranslationCacheMigration(): Promise<MigrationResult> {
   const stored = await chrome.storage.local.get([
     "lastClearedCacheVersion",
     "lastClearedContextVersion",
@@ -76,6 +105,7 @@ export async function getCachedTranslation(
   settings: ProviderSettings,
   _context: ThreadContextPlan = { recentMessages: [] },
 ): Promise<string | undefined> {
+  await ensureCacheMigrated()
   const id = getTranslationCacheId(message, settings)
   const entry = await getEntry(id)
   if (!entry) return undefined
@@ -97,6 +127,7 @@ export async function cacheTranslation(
   translation: string,
   _context: ThreadContextPlan = { recentMessages: [] },
 ): Promise<void> {
+  await ensureCacheMigrated()
   const database = await openDatabase()
   const entry: TranslationCacheEntry = {
     id: getTranslationCacheId(message, settings),
@@ -122,11 +153,8 @@ export async function cleanupExpiredTranslations(): Promise<void> {
   try {
     const database = await openDatabase()
     const cutoff = Date.now() - TRANSLATION_CACHE_RETENTION_MS
-    await new Promise<void>((resolve, reject) => {
-      const tx = database.transaction(STORE_NAME, "readwrite")
-      const store = tx.objectStore(STORE_NAME)
+    await runWriteTransaction(database, STORE_NAME, (store) => {
       const request = store.openCursor()
-      request.onerror = () => reject(request.error)
       request.onsuccess = () => {
         const cursor = request.result
         if (cursor) {
@@ -135,10 +163,9 @@ export async function cleanupExpiredTranslations(): Promise<void> {
             cursor.delete()
           }
           cursor.continue()
-        } else {
-          resolve()
         }
       }
+      return request
     })
   } catch {
     // Periodic background cleanup failure should not affect active user workflow
@@ -194,9 +221,5 @@ function transaction<T>(
   mode: IDBTransactionMode,
   operation: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const request = operation(database.transaction(STORE_NAME, mode).objectStore(STORE_NAME))
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => resolve(request.result)
-  })
+  return runStoreRequest(database, STORE_NAME, mode, operation)
 }

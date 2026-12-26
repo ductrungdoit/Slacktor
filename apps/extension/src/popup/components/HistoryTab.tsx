@@ -86,7 +86,7 @@ export function HistoryTab({ history, onRestore, onDelete, onClear }: HistoryTab
                           size="icon-sm"
                           aria-label="Delete history entry"
                           onClick={(event) => event.stopPropagation()}
-                          className="text-muted-foreground hover:text-destructive mr-1 shrink-0 self-center opacity-0 transition-opacity group-hover:opacity-100"
+                          className="text-muted-foreground hover:text-destructive mr-1 shrink-0 self-center opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
                         >
                           <Trash2 />
                         </Button>
