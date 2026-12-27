@@ -1,9 +1,12 @@
 import {
   applyInlineFormattingHtml,
   createMarkdownListBuilder,
+  createSafeTokenDelimiter,
   escapeHtml,
+  escapeRegExpLiteral,
   hasMarkdownFormatting,
   LIST_LINE_REGEX,
+  replaceInlineCodeSpans,
   SLACK_FORMAT_MARKERS,
   stripInlineFormattingMarkers,
   wrapCodeFence,
@@ -101,6 +104,49 @@ export function isTranslateDraftShortcut(event: KeyboardEvent): boolean {
   // and exclude Shift so Ctrl+Shift+Q (Chrome quit on Windows/Linux) is never intercepted.
   if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false
   return event.code === "KeyQ" || event.key.toLowerCase() === "q"
+}
+
+export type ComposerPanelShortcut = "apply" | "copy" | "copy-mod" | "copy-back" | "retranslate"
+
+export type ComposerPanelShortcutHint = { label: string; aria: string }
+
+export function getComposerPanelShortcutHints(os: PlatformOs = detectPlatformOs()): {
+  apply: ComposerPanelShortcutHint
+  copy: ComposerPanelShortcutHint
+  copyBack: ComposerPanelShortcutHint
+  retranslate: ComposerPanelShortcutHint
+  close: ComposerPanelShortcutHint
+} {
+  return {
+    apply: { label: "Enter", aria: "Enter" },
+    copy: { label: "C", aria: os === "mac" ? "C Meta+C" : "C Control+C" },
+    copyBack: { label: os === "mac" ? "⇧C" : "Shift+C", aria: "Shift+C" },
+    retranslate: { label: "R", aria: "R Control+Q" },
+    close: { label: "Esc", aria: "Escape" },
+  }
+}
+
+export function getComposerPanelShortcut(
+  event: KeyboardEvent,
+  os: PlatformOs = detectPlatformOs(),
+): ComposerPanelShortcut | undefined {
+  if (event.isComposing || event.keyCode === 229) return undefined
+  const noMods = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+  if (event.key === "Enter" && noMods) return "apply"
+
+  const isC = event.code === "KeyC" || event.key.toLowerCase() === "c"
+  if (isC) {
+    if (noMods) return "copy"
+    if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) return "copy-back"
+    const isCopyMod =
+      os === "mac" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+    if (isCopyMod && !event.altKey && !event.shiftKey) return "copy-mod"
+  }
+
+  const isR = event.code === "KeyR" || event.key.toLowerCase() === "r"
+  if (isR && noMods) return "retranslate"
+
+  return undefined
 }
 
 function isIgnoredNode(node: HTMLElement): boolean {
@@ -632,7 +678,7 @@ export type ComposerRenderOptions = {
 }
 
 const MARKDOWN_LINK_RE =
-  /\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(((?:https?:\/\/|mailto:)(?:[^\s()<>"]+|\([^\s()<>"]*\))+)\)/gi
+  /\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(((?:https?:\/\/|mailto:)(?:[^\s()<>"]|\([^\s()<>"]*\))+)\)/gi
 const RAW_URL_RE = /(^|[\s(])([*_~]*)(https?:\/\/[^\s<>"'`]+)/gi
 
 function splitRawUrlMatch(markers: string, raw: string): { url: string; trailing: string } {
@@ -676,11 +722,15 @@ function renderInlineMarkdown(
   preservedTokens: ComposerPreservedToken[],
   options: ComposerRenderOptions = {},
 ): InlineResult {
+  const { prefix: tokenPrefix, suffix: tokenSuffix } = createSafeTokenDelimiter(line)
+  const escapedTokenPrefix = escapeRegExpLiteral(tokenPrefix)
+  const escapedTokenSuffix = escapeRegExpLiteral(tokenSuffix)
+  const tokenRegex = new RegExp(`${escapedTokenPrefix}(\\d+)${escapedTokenSuffix}`, "g")
   const htmlTokens: string[] = []
   const plainTokens: string[] = []
 
   const addToken = (html: string, plain: string): string => {
-    const id = `\uE000${htmlTokens.length}\uE001`
+    const id = `${tokenPrefix}${htmlTokens.length}${tokenSuffix}`
     htmlTokens.push(html)
     plainTokens.push(plain)
     return id
@@ -688,15 +738,15 @@ function renderInlineMarkdown(
 
   let working = line
 
-  // 1. Inline code spans (supports double backticks and single backticks)
-  working = working.replace(/``(.+?)``|`([^`\n]+?)`/g, (_match, dbl?: string, sgl?: string) => {
-    const code = (dbl ?? sgl ?? "").trim()
+  // 1. Inline code spans (supports single, double, triple, or longer backtick delimiters in O(N))
+  working = replaceInlineCodeSpans(working, (rawSpan) => {
+    const code = rawSpan.trim()
     return addToken(`<code>${escapeHtml(code)}</code>`, code)
   })
 
   // 2. Markdown links [label](https://... | http://... | mailto:...)
   working = working.replace(
-    /\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(((?:https?:\/\/|mailto:)(?:[^\s()<>"]+|\([^\s()<>"]*\))+)\)/gi,
+    /\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(((?:https?:\/\/|mailto:)(?:[^\s()<>"]|\([^\s()<>"]*\))+)\)/gi,
     (fullMatch, label: string, url: string) => {
       const cleanUrl = url.trim()
       if (!SAFE_LINK_PROTOCOL_RE.test(cleanUrl)) return fullMatch
@@ -733,7 +783,7 @@ function renderInlineMarkdown(
 
   // Build plainText before inserting HTML tags via shared marker stripper
   let plainWorking = stripInlineFormattingMarkers(working)
-  plainWorking = plainWorking.replace(/\uE000(\d+)\uE001/g, (_m, idx: string) => {
+  plainWorking = plainWorking.replace(tokenRegex, (_m, idx: string) => {
     return plainTokens[Number.parseInt(idx, 10)] ?? ""
   })
 
@@ -757,11 +807,15 @@ function renderInlineMarkdown(
       const endsWord = /[\p{L}\p{N}_]$/u.test(candidate.needle)
       const prefixBound = startsWord ? "(?<![\\p{L}\\p{N}_])" : ""
       const suffixBound = endsWord ? "(?![\\p{L}\\p{N}_])" : ""
+      // Skip already-tokenized placeholders so short needles (e.g. "0" or "1")
+      // never match the numeric token index inside a placeholder.
       const pattern = new RegExp(
-        `${prefixBound}${escapeRegExp(candidate.needle)}${suffixBound}`,
+        `(${escapedTokenPrefix}\\d+${escapedTokenSuffix})|${prefixBound}${escapeRegExp(candidate.needle)}${suffixBound}`,
         "gu",
       )
-      htmlWorking = htmlWorking.replace(pattern, () => addToken(candidate.html, candidate.needle))
+      htmlWorking = htmlWorking.replace(pattern, (match, existingToken?: string) =>
+        existingToken ? match : addToken(candidate.html, candidate.needle),
+      )
     }
   }
 
@@ -769,7 +823,7 @@ function renderInlineMarkdown(
   htmlWorking = applyInlineFormattingHtml(htmlWorking, { strikeTag: "s" })
 
   // 7. Unmask tokens
-  htmlWorking = htmlWorking.replace(/\uE000(\d+)\uE001/g, (_m, idx: string) => {
+  htmlWorking = htmlWorking.replace(tokenRegex, (_m, idx: string) => {
     return htmlTokens[Number.parseInt(idx, 10)] ?? ""
   })
 
@@ -905,7 +959,13 @@ export function markdownToComposerHtml(
 }
 
 export function extractPlainTextFromHtml(html: string): string {
-  const container = document.createElement("div")
-  container.innerHTML = html
-  return extractComposerDomText(container, "text")
+  // Parse inside an inert document so image URLs are not fetched and inline
+  // event handlers can never execute during HTML-to-text extraction.
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(html, "text/html")
+    return extractComposerDomText(doc.body, "text")
+  }
+  const doc = document.implementation.createHTMLDocument("")
+  doc.body.innerHTML = html
+  return extractComposerDomText(doc.body, "text")
 }

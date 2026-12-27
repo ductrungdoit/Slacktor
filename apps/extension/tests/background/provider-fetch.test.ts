@@ -1,3 +1,4 @@
+import { getChromeMock } from "@test/chrome-mock"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 describe("background/provider-fetch", () => {
@@ -181,5 +182,28 @@ describe("background/provider-fetch", () => {
     await vi.advanceTimersByTimeAsync(1)
     await req4
     expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it("does not invoke fetch if the caller aborts while countLlmRequest is pending", async () => {
+    const chromeMock = getChromeMock()
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const controller = new AbortController()
+    const originalSet = chromeMock.storage.local.set.getMockImplementation()
+    chromeMock.storage.local.set.mockImplementationOnce(async (items: Record<string, unknown>) => {
+      controller.abort(new DOMException("Aborted during usage count", "AbortError"))
+      return originalSet ? originalSet(items) : undefined
+    })
+
+    const { providerFetch } = await import("../../src/background/provider-fetch")
+    await expect(
+      providerFetch(
+        "https://api.example.com/aborted",
+        { signal: controller.signal },
+        { bypassRateLimit: true },
+      ),
+    ).rejects.toThrow("Aborted during usage count")
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

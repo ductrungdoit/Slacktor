@@ -9,6 +9,7 @@ const clearRecentTranslationsMock = vi.fn()
 const quickTranslateMock = vi.fn()
 const testProviderMock = vi.fn()
 const composerTranslateMock = vi.fn()
+const abortAllSummaryRefreshesMock = vi.fn()
 const buildThreadContextPlanMock = vi.fn()
 const saveContextMessageMock = vi.fn()
 const clearContextStoreMock = vi.fn()
@@ -38,6 +39,7 @@ vi.mock("../../src/background/composer-translation-service", () => ({
 }))
 
 vi.mock("../../src/background/context-store", () => ({
+  abortAllSummaryRefreshes: (...args: unknown[]) => abortAllSummaryRefreshesMock(...args),
   buildThreadContextPlan: (...args: unknown[]) => buildThreadContextPlanMock(...args),
   saveContextMessage: (...args: unknown[]) => saveContextMessageMock(...args),
   clearContextStore: (...args: unknown[]) => clearContextStoreMock(...args),
@@ -953,5 +955,167 @@ describe("background/service-worker", () => {
     resolveMigration()
     await expect(gatedComposer).resolves.toMatchObject({ ok: true, translation: "Hi" })
     expect(composerTranslateMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("isolates cancel-translation by tab, locks session storage access, trims credentials, and clamps stats", async () => {
+    const chromeMock = getChromeMock()
+    chromeMock.storage.local.__seed({
+      "provider-settings": makeProviderSettings({
+        baseUrl: "   ",
+        apiKey: "   ",
+        model: "   ",
+      }),
+    })
+
+    await import("../../src/background/service-worker")
+    await flushMicrotasks()
+
+    // Defense-in-depth: both local and session storage restricted to TRUSTED_CONTEXTS
+    expect(chromeMock.storage.local.setAccessLevel).toHaveBeenCalledWith({
+      accessLevel: "TRUSTED_CONTEXTS",
+    })
+    expect(chromeMock.storage.session.setAccessLevel).toHaveBeenCalledWith({
+      accessLevel: "TRUSTED_CONTEXTS",
+    })
+
+    // Whitespace-only credentials must report configured: false
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({ type: "get-public-settings" }, slackTabSender),
+    ).resolves.toMatchObject({ configured: false })
+
+    // Cross-tab cancel-translation must NOT abort another tab's in-flight request with the same requestId
+    chromeMock.storage.local.__seed({
+      "provider-settings": makeProviderSettings({
+        extensionEnabled: true,
+        privacyConsent: true,
+      }),
+    })
+    let resolveTab1!: (value: string) => void
+    translateMessageMock.mockImplementationOnce(
+      (_msg: RawSlackMessage, _ctx: unknown, _force: unknown, signal: AbortSignal) =>
+        new Promise<string>((resolve, reject) => {
+          resolveTab1 = resolve
+          signal.addEventListener("abort", () => reject(signal.reason))
+        }),
+    )
+
+    const tab1Request = chromeMock.runtime.onMessage.__dispatch(
+      { type: "translate", message: sampleMessage, requestId: "shared-req-id" },
+      slackTabSender,
+    )
+    await flushMicrotasks()
+
+    // Tab 7 attempts to cancel "shared-req-id" owned by tab 1
+    await chromeMock.runtime.onMessage.__dispatch(
+      { type: "cancel-translation", requestId: "shared-req-id" },
+      slackTab7Sender,
+    )
+    resolveTab1("Tab 1 survived")
+    await expect(tab1Request).resolves.toEqual({ ok: true, translation: "Tab 1 survived" })
+
+    // Negative / NaN stats are clamped to 0
+    await chromeMock.runtime.onMessage.__dispatch(
+      { type: "update-slack-translation-stats", waiting: -5, active: Number.NaN },
+      slackTabSender,
+    )
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "get-slack-translation-stats",
+        tabId: 1,
+      }),
+    ).resolves.toMatchObject({ waiting: 0, active: 0 })
+
+    // Disabling extension aborts in-flight background summary refreshes too
+    abortAllSummaryRefreshesMock.mockClear()
+    await chromeMock.runtime.onMessage.__dispatch({
+      type: "set-extension-enabled",
+      enabled: false,
+    })
+    expect(abortAllSummaryRefreshesMock).toHaveBeenCalledWith("Slacktor is disabled.")
+
+    // Malformed payloads are rejected cleanly without throwing TypeError
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({ type: "translate", message: null }, slackTabSender),
+    ).resolves.toEqual({ ok: false, error: "Invalid message payload." })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch(
+        { type: "translate", message: sampleMessage, context: { recentMessages: null } },
+        slackTabSender,
+      ),
+    ).resolves.toEqual({ ok: false, error: "Invalid message payload." })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch(
+        { type: "observe-message", message: { messageId: "" } },
+        slackTabSender,
+      ),
+    ).resolves.toEqual({ ok: false })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch(
+        { type: "get-thread-context", message: undefined },
+        slackTabSender,
+      ),
+    ).resolves.toEqual({ recentMessages: [] })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "quick-translate",
+        text: undefined,
+        targetLanguage: "Japanese",
+        backTranslationLanguage: "English",
+      }),
+    ).resolves.toEqual({ ok: false, error: "Write a message first." })
+
+    // Runtime payload validation for visibility, extension enabled, composer-translate thread, and test-provider control chars
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "set-translation-visibility",
+        visible: "yes",
+      }),
+    ).resolves.toEqual({ ok: false, error: "Invalid visibility payload." })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "set-extension-enabled",
+        enabled: 1,
+      }),
+    ).resolves.toEqual({ ok: false, error: "Invalid extension state payload." })
+
+    composerTranslateMock.mockClear()
+    for (const badPayload of [
+      { type: "composer-translate", requestId: "c1", text: 123 },
+      { type: "composer-translate", requestId: "c1", text: "Hi", thread: null },
+      { type: "composer-translate", requestId: "c1", text: "Hi", thread: [] },
+      { type: "composer-translate", requestId: "c1", text: "Hi", thread: { conversationId: "" } },
+      {
+        type: "composer-translate",
+        requestId: "c1",
+        text: "Hi",
+        thread: { conversationId: "C1", workspaceId: 99 },
+      },
+      {
+        type: "composer-translate",
+        requestId: "c1",
+        text: "Hi",
+        thread: { conversationId: "C1", threadRootTs: {} },
+      },
+    ]) {
+      await expect(
+        chromeMock.runtime.onMessage.__dispatch(badPayload, slackTabSender),
+      ).resolves.toEqual({ ok: false, error: "Invalid composer translation payload." })
+    }
+    expect(composerTranslateMock).not.toHaveBeenCalled()
+
+    testProviderMock.mockClear()
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "test-provider",
+        settings: makeProviderSettings({ apiKey: "sk-bad\r\nHeader: 1" }),
+      }),
+    ).resolves.toEqual({ ok: false, error: "API key contains invalid control characters." })
+    await expect(
+      chromeMock.runtime.onMessage.__dispatch({
+        type: "test-provider",
+        settings: makeProviderSettings({ model: "gpt-4o\u0000mini" }),
+      }),
+    ).resolves.toEqual({ ok: false, error: "Model name contains invalid control characters." })
+    expect(testProviderMock).not.toHaveBeenCalled()
   })
 })

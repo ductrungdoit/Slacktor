@@ -21,7 +21,10 @@ export function ChangelogPage() {
               >
                 <div className="md:sticky md:top-24 md:self-start">
                   <h2 id={`${anchor}-title`} className="text-2xl font-semibold tracking-tight">
-                    <a href={`#${anchor}`} className="hover:text-primary">
+                    <a
+                      href={`#${anchor}`}
+                      className="hover:text-primary focus-visible:ring-ring/50 rounded-sm outline-none focus-visible:ring-[3px]"
+                    >
                       {release.version}
                     </a>
                   </h2>

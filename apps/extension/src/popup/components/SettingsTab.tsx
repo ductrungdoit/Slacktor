@@ -11,8 +11,11 @@ import {
   providerSettingsSchema,
   toProviderFormValues,
 } from "@/components/ProviderSettingsPanel"
+import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { useProviderDraftPersistence } from "@/hooks/useProviderDraftPersistence"
 import type { useProviderSettings } from "@/hooks/useProviderSettings"
+import { toast } from "@/hooks/useToast"
 import type { QuickTranslatorLanguages } from "@/lib/config-transfer"
 import type { ThemeMode } from "@/lib/theme-mode"
 
@@ -53,8 +56,14 @@ export function SettingsTab({
     defaultValues: toProviderFormValues(provider.saved),
   })
   const isDirty = form.formState.isDirty
+  const { discardDraft, clearDraft } = useProviderDraftPersistence({
+    form,
+    saved: provider.saved,
+    loaded: provider.loaded,
+  })
 
   const handleProviderImported = (settings: ProviderSettings) => {
+    clearDraft(settings)
     form.reset(toProviderFormValues(settings))
   }
 
@@ -63,8 +72,8 @@ export function SettingsTab({
   }, [isDirty, onDirtyChange])
 
   useEffect(() => {
-    if (resetRef) resetRef.current = () => form.reset(toProviderFormValues(provider.saved))
-  }, [resetRef, form, provider.saved])
+    if (resetRef) resetRef.current = discardDraft
+  }, [resetRef, discardDraft])
 
   return (
     <Tabs
@@ -108,11 +117,25 @@ export function SettingsTab({
               : "pointer-events-none grid-rows-[0fr] opacity-0",
           )}
           aria-hidden={!isDirty}
+          inert={!isDirty}
         >
           <div className="min-h-0 overflow-hidden">
             <div className="bg-warning text-warning-foreground flex items-center gap-2 border-t px-4 py-1.5 text-xs">
               <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
               <span className="font-medium">Unsaved provider changes — remember to save.</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                className="text-warning-foreground hover:bg-warning-foreground/15 hover:text-warning-foreground ml-auto shrink-0"
+                onClick={() => {
+                  provider.resetDraft()
+                  discardDraft()
+                  toast.success("Unsaved provider changes discarded.")
+                }}
+              >
+                Discard
+              </Button>
             </div>
           </div>
         </div>
@@ -122,7 +145,7 @@ export function SettingsTab({
 
       {/* Both panels stay mounted so switching sections never drops unsaved input. */}
       <TabsContent value="provider" forceMount className="data-[state=inactive]:hidden">
-        <ProviderSettingsPanel form={form} provider={provider} />
+        <ProviderSettingsPanel form={form} provider={provider} onSaved={clearDraft} />
       </TabsContent>
       <TabsContent value="app" forceMount className="data-[state=inactive]:hidden">
         <AppSettingsPanel

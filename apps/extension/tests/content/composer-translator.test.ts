@@ -1254,4 +1254,457 @@ describe("content/composer-translator", () => {
     await vi.advanceTimersByTimeAsync(30)
     expect(shadow.querySelector(".panel")).toBeNull()
   })
+
+  it("anchors to wysiwyg suffix in input-overlay mode, respects double-decker notification bars above top banner, and reacts to formatting bar toggle", async () => {
+    vi.useFakeTimers()
+    const chromeMock = getChromeMock()
+    chromeMock.runtime.sendMessage.mockImplementation((msg: unknown) => {
+      const req = msg as { type: string }
+      if (req.type === "get-public-settings") return Promise.resolve(makePublicSettings())
+      if (req.type === "composer-translate") {
+        return Promise.resolve({
+          ok: true,
+          translation: "Translated draft",
+          backTranslation: "Draft text",
+          targetLanguage: "English",
+          backTranslationLanguage: "Vietnamese",
+          historySaved: true,
+        })
+      }
+      return Promise.resolve({ ok: true })
+    })
+
+    const mockRect = (
+      el: HTMLElement,
+      rect: { top: number; left: number; width: number; height: number },
+    ) => {
+      Object.defineProperty(el, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({
+          top: rect.top,
+          left: rect.left,
+          right: rect.left + rect.width,
+          bottom: rect.top + rect.height,
+          width: rect.width,
+          height: rect.height,
+          x: rect.left,
+          y: rect.top,
+          toJSON: () => ({}),
+        }),
+      })
+    }
+
+    const outer = document.createElement("div")
+    outer.className = "p-message_pane_input"
+    outer.setAttribute("data-qa", "message_input_container")
+    mockRect(outer, { top: 440, left: 20, width: 700, height: 172 })
+
+    const inner = document.createElement("div")
+    inner.className = "p-message_pane_input_inner"
+    mockRect(inner, { top: 440, left: 20, width: 700, height: 172 })
+
+    const topBanner = document.createElement("div")
+    topBanner.className = "p-message_pane_input_inner_top"
+    topBanner.textContent = "External banner"
+    mockRect(topBanner, { top: 440, left: 20, width: 700, height: 36 })
+
+    const main = document.createElement("div")
+    main.className = "p-message_pane_input_inner_main"
+    mockRect(main, { top: 476, left: 20, width: 700, height: 104 })
+
+    const workspaceInput = document.createElement("div")
+    workspaceInput.className = "p-workspace__input"
+    mockRect(workspaceInput, { top: 476, left: 20, width: 700, height: 104 })
+
+    const box = document.createElement("div")
+    box.className = "c-wysiwyg_container c-wysiwyg_container--with_input_overlay"
+    mockRect(box, { top: 476, left: 20, width: 700, height: 104 })
+
+    // In input-overlay mode, message_input extends vertically into the footer overlay area
+    const inputContainer = document.createElement("div")
+    inputContainer.setAttribute("data-qa", "message_input")
+    mockRect(inputContainer, { top: 482, left: 28, width: 684, height: 92 })
+
+    const composer = document.createElement("div")
+    composer.className = "ql-editor"
+    composer.setAttribute("contenteditable", "true")
+    composer.textContent = "Draft text"
+    inputContainer.append(composer)
+
+    const footer = document.createElement("div")
+    footer.className = "c-wysiwyg_container__footer c-wysiwyg_container__footer--input_overlay"
+    mockRect(footer, { top: 540, left: 28, width: 684, height: 36 })
+
+    const prefix = document.createElement("div")
+    prefix.className = "c-wysiwyg_container__prefix"
+    prefix.setAttribute("data-qa", "wysiwyg-container_prefix")
+    const attachBtn = document.createElement("button")
+    attachBtn.type = "button"
+    mockRect(attachBtn, { top: 544, left: 28, width: 28, height: 28 })
+    prefix.append(attachBtn)
+
+    const toolbarButtons = document.createElement("div")
+    toolbarButtons.className = "c-wysiwyg_container__toolbar_buttons"
+    toolbarButtons.setAttribute("data-qa", "wysiwyg-container_toolbar-buttons")
+    const formattingGroup = document.createElement("div")
+    formattingGroup.className = "p-composer__formatting_buttons"
+    formattingGroup.setAttribute("aria-hidden", "true")
+    formattingGroup.setAttribute("inert", "")
+    const boldBtn = document.createElement("button")
+    boldBtn.type = "button"
+    mockRect(boldBtn, { top: 544, left: 590, width: 28, height: 28 })
+    formattingGroup.append(boldBtn)
+
+    const toggleFormatBtn = document.createElement("button")
+    toggleFormatBtn.type = "button"
+    toggleFormatBtn.setAttribute("data-qa", "texty_composer_button")
+    mockRect(toggleFormatBtn, { top: 544, left: 90, width: 28, height: 28 })
+    toolbarButtons.append(formattingGroup, toggleFormatBtn)
+
+    const suffix = document.createElement("div")
+    suffix.className = "c-wysiwyg_container__suffix"
+    suffix.setAttribute("data-qa", "wysiwyg-container_suffix")
+    const sendGroup = document.createElement("span")
+    sendGroup.className = "c-wysiwyg_container__send_button_group"
+
+    const optionsBtn = document.createElement("button")
+    optionsBtn.type = "button"
+    optionsBtn.setAttribute("data-qa", "texty_send_options_button")
+    optionsBtn.setAttribute("aria-label", "送信予約")
+    mockRect(optionsBtn, { top: 544, left: 646, width: 28, height: 28 })
+
+    const sendBtn = document.createElement("button")
+    sendBtn.type = "button"
+    sendBtn.setAttribute("data-qa", "texty_send_button")
+    sendBtn.setAttribute("aria-label", "今すぐ送信")
+    mockRect(sendBtn, { top: 544, left: 680, width: 28, height: 28 })
+
+    sendGroup.append(optionsBtn, sendBtn)
+    suffix.append(sendGroup)
+    footer.append(prefix, toolbarButtons, suffix)
+
+    // Sibling expand button outside footer (must not be treated as a footer button)
+    const expandWrap = document.createElement("div")
+    expandWrap.className = "c-wysiwyg_container__expand_toggle"
+    const expandBtn = document.createElement("button")
+    expandBtn.type = "button"
+    expandBtn.setAttribute("data-qa", "composer_expand_toggle_button")
+    mockRect(expandBtn, { top: 536, left: 620, width: 24, height: 24 })
+    expandWrap.append(expandBtn)
+
+    // Tall double-decker notification bar (32px > 24px) below composer inside inner
+    const notificationBar = document.createElement("div")
+    notificationBar.className = "p-notification_bar p-notification_bar--double_decker"
+    mockRect(notificationBar, { top: 580, left: 20, width: 700, height: 32 })
+
+    box.append(inputContainer, footer, expandWrap)
+    workspaceInput.append(box)
+    main.append(workspaceInput)
+    inner.append(topBanner, main, notificationBar)
+    outer.append(inner)
+    document.body.append(outer)
+
+    const { startComposerTranslator } = await import("../../src/content/composer-translator")
+    startComposerTranslator()
+
+    composer.dispatchEvent(new FocusEvent("focusin", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(30)
+
+    const shadow = document.querySelector("[data-slacktor-composer-ui]")!.shadowRoot!
+    const trigger = shadow.querySelector<HTMLButtonElement>("button.trigger")!
+    // Placed 6px left of texty_send_options_button (646 - 28 - 6 = 612), ignoring sibling expandBtn
+    expect(trigger.classList.contains("in-footer")).toBe(true)
+    expect(trigger.style.top).toBe("544px")
+    expect(trigger.style.left).toBe("612px")
+
+    // Panel anchors above p-message_pane_input_inner_top (440 - 6 = 434), even with 32px notification bar
+    trigger.click()
+    await vi.advanceTimersByTimeAsync(30)
+    const panel = shadow.querySelector<HTMLElement>("section.panel")!
+    expect(panel.style.bottom).toBe(`${Math.max(0, window.innerHeight - 434)}px`)
+
+    // Expanding formatting bar inside footer (removing aria-hidden/inert) triggers immediate reposition fallback
+    formattingGroup.removeAttribute("aria-hidden")
+    formattingGroup.removeAttribute("inert")
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(30)
+    expect(trigger.classList.contains("in-footer")).toBe(false)
+    expect(Number.parseFloat(trigger.style.top)).toBeLessThan(440)
+  })
+
+  it("supports panel keyboard shortcuts (Enter, C, Shift+C, R) and shows shortcut hints in tooltips", async () => {
+    vi.useFakeTimers()
+    const chromeMock = getChromeMock()
+    const publicSettings = makePublicSettings()
+    const { composer } = setupComposerDom()
+
+    let translateCalls = 0
+    chromeMock.runtime.sendMessage.mockImplementation((msg: unknown) => {
+      const req = msg as { type: string }
+      if (req.type === "get-public-settings") return Promise.resolve(publicSettings)
+      if (req.type === "composer-translate") {
+        translateCalls += 1
+        return Promise.resolve({
+          ok: true,
+          translation: "Hello team",
+          backTranslation: "Xin chào cả nhóm",
+          targetLanguage: "English",
+          backTranslationLanguage: "Vietnamese",
+          historySaved: true,
+        })
+      }
+      return Promise.resolve({ ok: true })
+    })
+
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: vi.fn((command: string, _ui?: boolean, value?: string) => {
+        if (command === "insertText" && typeof value === "string") {
+          composer.textContent = value
+          return true
+        }
+        return false
+      }),
+    })
+
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" })
+    Object.defineProperty(navigator, "userAgentData", {
+      configurable: true,
+      value: { platform: "Windows" },
+    })
+
+    const { startComposerTranslator } = await import("../../src/content/composer-translator")
+    startComposerTranslator()
+
+    composer.dispatchEvent(new FocusEvent("focusin", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(30)
+
+    const shadow = document.querySelector("[data-slacktor-composer-ui]")!.shadowRoot!
+    shadow.querySelector<HTMLButtonElement>("button.trigger")!.click()
+    await vi.advanceTimersByTimeAsync(30)
+
+    const panel = shadow.querySelector<HTMLElement>("section.panel")!
+    expect(shadow.activeElement).toBe(panel)
+
+    const applyBtn = panel.querySelector<HTMLButtonElement>('[data-action="apply-translation"]')!
+    const copyBtn = panel.querySelector<HTMLButtonElement>('[data-action="copy-translation"]')!
+    const copyBackBtn = panel.querySelector<HTMLButtonElement>('[data-action="copy-back"]')!
+    const retranslateBtn = panel.querySelector<HTMLButtonElement>('[data-action="retranslate"]')!
+    const closeBtn = panel.querySelector<HTMLButtonElement>('[data-action="close"]')!
+
+    expect(applyBtn.dataset.tip).toBe("Replace draft with translation (Enter)")
+    expect(applyBtn.getAttribute("aria-keyshortcuts")).toBe("Enter")
+    expect(applyBtn.getAttribute("aria-label")).toBe("Replace Slack draft with English translation")
+    expect(copyBtn.dataset.tip).toBe("Copy (C)")
+    expect(copyBtn.getAttribute("aria-keyshortcuts")).toBe("C Control+C")
+    expect(copyBtn.getAttribute("aria-label")).toBe("Copy English translation")
+    expect(copyBackBtn.dataset.tip).toBe("Copy (Shift+C)")
+    expect(copyBackBtn.getAttribute("aria-keyshortcuts")).toBe("Shift+C")
+    expect(copyBackBtn.getAttribute("aria-label")).toBe("Copy Vietnamese translation")
+    expect(retranslateBtn.dataset.tip).toBe("Translate again (R)")
+    expect(retranslateBtn.getAttribute("aria-keyshortcuts")).toBe("R Control+Q")
+    expect(retranslateBtn.getAttribute("aria-label")).toBe("Translate the current draft again")
+    expect(closeBtn.dataset.tip).toBe("Close (Esc)")
+    expect(closeBtn.getAttribute("aria-keyshortcuts")).toBe("Escape")
+    expect(closeBtn.getAttribute("aria-label")).toBe("Close the Slacktor translation")
+
+    // C copies translation and keeps focus in panel
+    const copyEvent = new KeyboardEvent("keydown", {
+      key: "c",
+      code: "KeyC",
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(copyEvent)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(copyEvent.defaultPrevented).toBe(true)
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("Hello team")
+    expect(shadow.activeElement).toBe(panel)
+
+    // Shift+C copies back-translation
+    const copyBackEvent = new KeyboardEvent("keydown", {
+      key: "C",
+      code: "KeyC",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(copyBackEvent)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(copyBackEvent.defaultPrevented).toBe(true)
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("Xin chào cả nhóm")
+
+    // R triggers a second translation request
+    expect(translateCalls).toBe(1)
+    const retranslateEvent = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(retranslateEvent)
+    await vi.advanceTimersByTimeAsync(30)
+    expect(retranslateEvent.defaultPrevented).toBe(true)
+    expect(translateCalls).toBe(2)
+
+    // Ctrl+R is left to browser reload
+    const ctrlREvent = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(ctrlREvent)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(ctrlREvent.defaultPrevented).toBe(false)
+    expect(translateCalls).toBe(2)
+
+    // Enter while focused on Copy button does not trigger Apply
+    const currentCopyBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-action="copy-translation"]',
+    )!
+    currentCopyBtn.focus()
+    const enterOnCopy = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(enterOnCopy)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(enterOnCopy.defaultPrevented).toBe(false)
+    expect(composer.textContent).toBe("Xin chào cả nhóm")
+
+    // Enter while panel itself is focused replaces draft and closes panel
+    panel.focus()
+    const enterOnPanel = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    })
+    document.dispatchEvent(enterOnPanel)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(enterOnPanel.defaultPrevented).toBe(true)
+    expect(composer.textContent).toBe("Hello team")
+    expect(shadow.querySelector("section.panel")).toBeNull()
+  })
+
+  it("ignores scroll events from unrelated sibling containers instead of re-reading composer layout", async () => {
+    vi.useFakeTimers()
+    const chromeMock = getChromeMock()
+    chromeMock.runtime.sendMessage.mockImplementation((msg: unknown) => {
+      const req = msg as { type: string }
+      if (req.type === "get-public-settings") return Promise.resolve(makePublicSettings())
+      return Promise.resolve({ ok: true })
+    })
+
+    const { startComposerTranslator } = await import("../../src/content/composer-translator")
+    startComposerTranslator()
+
+    const siblingPane = document.createElement("div")
+    document.body.append(siblingPane)
+    const { container, composer } = setupComposerDom()
+    composer.dispatchEvent(new FocusEvent("focusin", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(50)
+
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame")
+    rafSpy.mockClear()
+
+    // Scrolling an unrelated sibling container (like Slack's message list) must not queue a re-render
+    siblingPane.dispatchEvent(new Event("scroll", { bubbles: false }))
+    expect(rafSpy).not.toHaveBeenCalled()
+
+    // Scrolling an ancestor of the composer DOES schedule a re-render
+    container.dispatchEvent(new Event("scroll", { bubbles: false }))
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+    rafSpy.mockRestore()
+  })
+
+  it("uses WCAG AA stale text styling and dismisses fixed tooltips on panel body scroll, composer scroll, resize, and close", async () => {
+    vi.useFakeTimers()
+    const chromeMock = getChromeMock()
+    chromeMock.runtime.sendMessage.mockImplementation((msg: unknown) => {
+      const req = msg as { type: string }
+      if (req.type === "get-public-settings") return Promise.resolve(makePublicSettings())
+      if (req.type === "composer-translate") {
+        return Promise.resolve({
+          ok: true,
+          translation: "Hello team",
+          backTranslation: "Xin chào cả nhóm",
+          targetLanguage: "English",
+          backTranslationLanguage: "Vietnamese",
+          historySaved: true,
+        })
+      }
+      return Promise.resolve({ ok: true })
+    })
+
+    const { startComposerTranslator } = await import("../../src/content/composer-translator")
+    startComposerTranslator()
+
+    const { container, composer } = setupComposerDom()
+    composer.dispatchEvent(new FocusEvent("focusin", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(50)
+
+    const shadow = document.querySelector("[data-slacktor-composer-ui]")!.shadowRoot!
+    const styleText = shadow.querySelector("style")?.textContent ?? ""
+    expect(styleText).not.toContain(".body.stale .text { opacity: 0.55;")
+    expect(styleText).toContain(".body.stale .text { color:")
+
+    shadow.querySelector<HTMLButtonElement>("button.trigger")!.click()
+    await vi.advanceTimersByTimeAsync(30)
+
+    const panel = shadow.querySelector<HTMLElement>("section.panel")!
+    const body = panel.querySelector<HTMLElement>(".body")!
+    const tip = shadow.querySelector<HTMLElement>(".tip")!
+    const copyBtn = panel.querySelector<HTMLButtonElement>('[data-action="copy-translation"]')!
+
+    // 1. Scrolling .body inside Shadow DOM hides the fixed tooltip
+    copyBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    body.dispatchEvent(new Event("scroll", { bubbles: false }))
+    expect(tip.style.display).toBe("none")
+
+    // 2. Scrolling an ancestor container of activeComposer hides the fixed tooltip
+    copyBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    container.dispatchEvent(new Event("scroll", { bubbles: false }))
+    expect(tip.style.display).toBe("none")
+
+    // 3. Resizing the window hides the fixed tooltip
+    copyBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    window.dispatchEvent(new Event("resize"))
+    expect(tip.style.display).toBe("none")
+
+    // 4. Closing the panel while a panel button tooltip is open hides the tooltip
+    copyBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    panel.querySelector<HTMLButtonElement>('[data-action="close"]')!.click()
+    expect(tip.style.display).toBe("none")
+
+    // 5. Repositioning the trigger or panel during render() (without scroll/resize) hides a stale fixed tooltip
+    const triggerBtn = shadow.querySelector<HTMLButtonElement>("button.trigger")!
+    triggerBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    vi.spyOn(container, "getBoundingClientRect").mockReturnValue(new DOMRect(120, 420, 480, 90))
+    composer.dispatchEvent(new Event("input", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(tip.style.display).toBe("none")
+
+    // Reopen panel, open tooltip on copy button, then move composer layout via render() without changing signature
+    triggerBtn.click()
+    await vi.advanceTimersByTimeAsync(30)
+    const reopenedPanel = shadow.querySelector<HTMLElement>("section.panel")!
+    const reopenedCopyBtn = reopenedPanel.querySelector<HTMLButtonElement>(
+      '[data-action="copy-translation"]',
+    )!
+    reopenedCopyBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+    expect(tip.style.display).toBe("block")
+    vi.spyOn(container, "getBoundingClientRect").mockReturnValue(new DOMRect(120, 320, 480, 90))
+    composer.dispatchEvent(new Event("input", { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(tip.style.display).toBe("none")
+  })
 })

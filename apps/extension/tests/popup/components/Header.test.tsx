@@ -60,7 +60,11 @@ describe("popup/components/Header", () => {
       </TooltipProvider>,
     )
 
-    expect(screen.getByRole("status", { name: "Provider is not configured" })).toBeInTheDocument()
+    const statusDot = screen.getByRole("status", { name: "Provider is not configured" })
+    expect(statusDot).toBeInTheDocument()
+    expect(statusDot.className).toContain("border-muted-foreground")
+    expect(statusDot.className).toContain("bg-transparent")
+    expect(statusDot.className).not.toContain("bg-muted-foreground")
     expect(screen.getByRole("switch", { name: "Show translations" })).not.toBeChecked()
   })
 })

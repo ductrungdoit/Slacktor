@@ -7,6 +7,7 @@ import {
   type ThreadContextPlan,
 } from "../shared/types"
 import { SLACKTOR_DB_VERSION } from "../shared/version"
+import { isAbortError } from "./errors"
 import { writeLog } from "./log-store"
 import type { SummarizeContextOptions } from "./summary-service"
 
@@ -61,6 +62,15 @@ let writesSinceCleanup = 0
 let lastCleanupAt = 0
 let summaryEpoch = 0
 const summaryRefreshes = new Map<string, Promise<void>>()
+const summaryControllers = new Map<string, AbortController>()
+
+export function abortAllSummaryRefreshes(reason = "Summary refresh cancelled."): void {
+  summaryEpoch += 1
+  for (const controller of summaryControllers.values()) {
+    controller.abort(new DOMException(reason, "AbortError"))
+  }
+  summaryControllers.clear()
+}
 
 export async function saveContextMessage(
   message: RawSlackMessage,
@@ -485,10 +495,16 @@ function scheduleSummaryRefresh(params: {
   } = params
   if (summaryRefreshes.has(scopeKey)) return
   const epoch = summaryEpoch
+  const controller = new AbortController()
+  summaryControllers.set(scopeKey, controller)
 
-  const refresh = summarize(messagesToSummarize, { previousSummary, scopeType })
+  const refresh = summarize(messagesToSummarize, {
+    previousSummary,
+    scopeType,
+    signal: controller.signal,
+  })
     .then((summary) => {
-      if (epoch !== summaryEpoch) return
+      if (epoch !== summaryEpoch || controller.signal.aborted) return
       return saveThreadSummary({
         threadKey: scopeKey,
         scopeType,
@@ -500,6 +516,7 @@ function scheduleSummaryRefresh(params: {
       })
     })
     .catch((error: unknown) => {
+      if (controller.signal.aborted || isAbortError(error)) return
       // Recent raw context remains available when a summary request fails.
       const errorName = error instanceof Error ? error.name : "UnknownError"
       const safeMessage =
@@ -517,7 +534,14 @@ function scheduleSummaryRefresh(params: {
         },
       })
     })
-    .finally(() => summaryRefreshes.delete(scopeKey))
+    .finally(() => {
+      if (summaryRefreshes.get(scopeKey) === refresh) {
+        summaryRefreshes.delete(scopeKey)
+      }
+      if (summaryControllers.get(scopeKey) === controller) {
+        summaryControllers.delete(scopeKey)
+      }
+    })
   summaryRefreshes.set(scopeKey, refresh)
 }
 
@@ -987,7 +1011,7 @@ export function upgradeSlacktorDatabase(request: IDBOpenDBRequest): void {
 }
 
 export async function clearContextStore(): Promise<void> {
-  summaryEpoch += 1
+  abortAllSummaryRefreshes("Context data cleared.")
   const database = await openDatabase()
   await Promise.all([
     transactionForStore(database, STORE_NAME, "readwrite", (store) => store.clear()),
@@ -996,7 +1020,7 @@ export async function clearContextStore(): Promise<void> {
 }
 
 export async function clearThreadSummaries(): Promise<void> {
-  summaryEpoch += 1
+  abortAllSummaryRefreshes("Thread summaries cleared.")
   const database = await openDatabase()
   await transactionForStore(database, SUMMARY_STORE_NAME, "readwrite", (store) => store.clear())
 }

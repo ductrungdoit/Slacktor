@@ -1,7 +1,4 @@
-import {
-  DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE,
-  DEFAULT_QUICK_TARGET_LANGUAGE,
-} from "../shared/languages"
+import { resolveQuickLanguages } from "../shared/languages"
 import type { ComposerTranslateRequest } from "../shared/messages"
 import { QUICK_UI_KEY } from "../shared/quick-history"
 import { getProviderSettings } from "../shared/settings"
@@ -30,7 +27,7 @@ export async function composerTranslate(
   if (!settings.privacyConsent) {
     throw new LocalGuardError("Accept the privacy notice in the Slacktor popup first.")
   }
-  const text = request.text.trim()
+  const text = typeof request.text === "string" ? request.text.trim() : ""
   if (!text) throw new LocalGuardError("Write a message first.")
 
   const { targetLanguage, backTranslationLanguage } = await getQuickLanguages(
@@ -39,6 +36,9 @@ export async function composerTranslate(
   const context = request.thread
     ? await loadThreadContext(request.thread, targetLanguage)
     : undefined
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException("Translation terminated.", "AbortError")
+  }
   const result = await quickTranslate(text, targetLanguage, backTranslationLanguage, {
     context,
     signal,
@@ -81,16 +81,11 @@ async function getQuickLanguages(
   const stored = await chrome.storage.local.get(QUICK_UI_KEY)
   const quickState = stored[QUICK_UI_KEY] as
     { targetLanguage?: unknown; backTranslationLanguage?: unknown } | undefined
-  const targetLanguage =
-    typeof quickState?.targetLanguage === "string" && quickState.targetLanguage.trim()
-      ? quickState.targetLanguage.trim()
-      : DEFAULT_QUICK_TARGET_LANGUAGE
-  const backTranslationLanguage =
-    typeof quickState?.backTranslationLanguage === "string" &&
-    quickState.backTranslationLanguage.trim()
-      ? quickState.backTranslationLanguage.trim()
-      : fallbackBackLanguage.trim() || DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE
-  return { targetLanguage, backTranslationLanguage }
+  return resolveQuickLanguages({
+    storedTarget: quickState?.targetLanguage,
+    storedBack: quickState?.backTranslationLanguage,
+    fallbackBack: fallbackBackLanguage,
+  })
 }
 
 async function loadThreadContext(

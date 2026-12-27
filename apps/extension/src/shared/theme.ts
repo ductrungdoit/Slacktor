@@ -36,7 +36,7 @@ export const SLACKTOR_PALETTES: Record<SlacktorThemeName, SlacktorPalette> = {
     primaryForeground: "#FFFFFF",
     success: "#007A5A",
     destructive: "#C4314B",
-    warning: "#9B6A00",
+    warning: "#8F6200",
     urgent: "#B45309",
     foreground: "#1D1C1D",
     mutedForeground: "#616061",

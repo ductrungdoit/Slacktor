@@ -59,6 +59,7 @@ export async function providerFetch(
 
   throwIfAborted(init?.signal)
   await countLlmRequest()
+  throwIfAborted(init?.signal)
   return fetchWithTimeout(input, init, options.timeoutMs ?? PROVIDER_TIMEOUT_MS)
 }
 
@@ -124,14 +125,14 @@ async function fetchWithTimeout(
 
   if (callerSignal?.aborted) {
     onCallerAbort()
-  } else {
-    callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
-    timer = setTimeout(() => {
-      timedOut = true
-      cleanup()
-      controller.abort(new ProviderTimeoutError(timeoutMs))
-    }, timeoutMs)
+    throw callerSignal.reason ?? new DOMException("Request aborted.", "AbortError")
   }
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
+  timer = setTimeout(() => {
+    timedOut = true
+    cleanup()
+    controller.abort(new ProviderTimeoutError(timeoutMs))
+  }, timeoutMs)
 
   const normalizeError = (error: unknown): unknown => {
     if (timedOut && !callerSignal?.aborted) {

@@ -18,7 +18,7 @@ type HeaderProps = {
 }
 
 const STATUS_DOT_CLASS: Record<ProviderStatus["state"], string> = {
-  unconfigured: "bg-muted-foreground/50",
+  unconfigured: "border-2 border-muted-foreground bg-transparent",
   ready: "bg-success",
   error: "bg-destructive",
 }
@@ -57,7 +57,10 @@ export function Header({
               role="status"
               tabIndex={0}
               aria-label={status.message}
-              className={cn("size-2 shrink-0 rounded-full", STATUS_DOT_CLASS[status.state])}
+              className={cn(
+                "focus-visible:ring-ring/50 size-2 shrink-0 rounded-full outline-none focus-visible:ring-[3px]",
+                STATUS_DOT_CLASS[status.state],
+              )}
             />
           </TooltipTrigger>
           <TooltipContent>{status.message}</TooltipContent>

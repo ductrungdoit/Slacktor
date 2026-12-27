@@ -3,15 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import {
   DEFAULT_PROVIDER_SETTINGS,
   getProviderSettings,
+  hasConfiguredProvider,
+  hasControlCharacters,
   type ProviderSettings,
   saveProviderSettings,
 } from "../../shared/settings"
 import { sendExtensionMessage } from "../lib/messaging"
 import { requestProviderPermission, revokeStaleProviderPermissions } from "../lib/permissions"
-
-function hasProviderConnection(settings: ProviderSettings): boolean {
-  return Boolean(settings.baseUrl.trim() && settings.model.trim() && settings.apiKey.trim())
-}
 
 export function useProviderSettings() {
   const [draft, setDraft] = useState<ProviderSettings>(DEFAULT_PROVIDER_SETTINGS)
@@ -22,8 +20,8 @@ export function useProviderSettings() {
   const mountedRef = useRef(true)
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve())
 
-  const configured = hasProviderConnection(draft)
-  const savedConfigured = hasProviderConnection(saved)
+  const configured = hasConfiguredProvider(draft)
+  const savedConfigured = hasConfiguredProvider(saved)
 
   const enqueueMutation = useCallback(<T>(task: () => Promise<T>): Promise<T> => {
     const run = mutationQueueRef.current.then(task)
@@ -43,6 +41,7 @@ export function useProviderSettings() {
   const resetDraft = useCallback(() => {
     draftRef.current = savedRef.current
     setDraft(savedRef.current)
+    void revokeStaleProviderPermissions(savedRef.current.baseUrl)
   }, [])
 
   /** Saves the provider draft: endpoint, model, API key, target language and
@@ -58,11 +57,16 @@ export function useProviderSettings() {
       if (!baseUrl || !apiKey || !model || !targetLanguage) {
         throw new Error("Enter endpoint, model, API key, and target language first.")
       }
+      if (hasControlCharacters(apiKey)) {
+        throw new Error("API key contains invalid control characters.")
+      }
+      if (hasControlCharacters(model)) {
+        throw new Error("Model name contains invalid control characters.")
+      }
       await requestProviderPermission(baseUrl)
       return enqueueMutation(async () => {
         const current = await getProviderSettings()
         const prevEnabled = current.extensionEnabled
-        const prevBaseUrl = current.baseUrl
         const next: ProviderSettings = {
           ...current,
           baseUrl,
@@ -73,7 +77,7 @@ export function useProviderSettings() {
           extensionEnabled:
             overrides?.extensionEnabled !== undefined
               ? overrides.extensionEnabled
-              : hasProviderConnection(current)
+              : hasConfiguredProvider(current)
                 ? current.extensionEnabled
                 : true,
           ...(overrides?.autoTranslate !== undefined
@@ -87,9 +91,7 @@ export function useProviderSettings() {
             : {}),
         }
         await saveProviderSettings(next)
-        if (prevBaseUrl !== next.baseUrl) {
-          await revokeStaleProviderPermissions(next.baseUrl)
-        }
+        await revokeStaleProviderPermissions(next.baseUrl)
         savedRef.current = next
         draftRef.current = next
         if (mountedRef.current) {
@@ -126,6 +128,12 @@ export function useProviderSettings() {
     }
     if (!next.baseUrl || !next.apiKey || !next.model) {
       throw new Error("Enter endpoint, model, and API key first.")
+    }
+    if (hasControlCharacters(next.apiKey)) {
+      throw new Error("API key contains invalid control characters.")
+    }
+    if (hasControlCharacters(next.model)) {
+      throw new Error("Model name contains invalid control characters.")
     }
     await requestProviderPermission(next.baseUrl)
     const response = await sendExtensionMessage<{ ok: boolean; error?: string }>({
@@ -207,7 +215,7 @@ export function useProviderSettings() {
         const current = await getProviderSettings()
         const next: ProviderSettings = {
           ...imported,
-          extensionEnabled: hasProviderConnection(imported) ? imported.extensionEnabled : false,
+          extensionEnabled: hasConfiguredProvider(imported) ? imported.extensionEnabled : false,
           privacyConsent: current.privacyConsent,
         }
         await saveProviderSettings(next)

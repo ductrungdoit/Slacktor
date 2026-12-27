@@ -171,6 +171,33 @@ describe("popup/hooks/useProviderSettings", () => {
     })
 
     expect(remove).toHaveBeenCalledWith({ origins: ["https://old.example.com/*"] })
+
+    // Also revokes temporary host origins granted during testProvider even when baseUrl stays unchanged or draft is reset
+    getAll.mockResolvedValueOnce({
+      origins: [
+        "https://app.slack.com/*",
+        "https://new.example.com/*",
+        "https://tested-only.example.com/*",
+      ],
+    })
+    await act(async () => {
+      await result.current.save({ model: "gpt-4.1" })
+    })
+    expect(remove).toHaveBeenCalledWith({ origins: ["https://tested-only.example.com/*"] })
+
+    getAll.mockResolvedValueOnce({
+      origins: [
+        "https://app.slack.com/*",
+        "https://new.example.com/*",
+        "https://discarded-test.example.com/*",
+      ],
+    })
+    act(() => {
+      result.current.resetDraft()
+    })
+    await waitFor(() =>
+      expect(remove).toHaveBeenCalledWith({ origins: ["https://discarded-test.example.com/*"] }),
+    )
   })
 
   it("does not clobber concurrent consent/app-flag changes during save and serializes mutations", async () => {

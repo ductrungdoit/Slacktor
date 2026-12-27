@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
   detectPlatformOs,
@@ -6,6 +6,8 @@ import {
   extractComposerDraft,
   extractPlainTextFromHtml,
   extractUrlsFromMarkdown,
+  getComposerPanelShortcut,
+  getComposerPanelShortcutHints,
   getTranslateShortcutLabel,
   hasMarkdownFormatting,
   isTranslateDraftShortcut,
@@ -69,6 +71,102 @@ describe("content/composer-format", () => {
           }),
         ),
       ).toBe(false)
+    })
+
+    it("maps panel shortcuts for Enter, C, Shift+C, platform copy, R, and ignores unsafe/modified keys", () => {
+      expect(getComposerPanelShortcutHints("windows")).toEqual({
+        apply: { label: "Enter", aria: "Enter" },
+        copy: { label: "C", aria: "C Control+C" },
+        copyBack: { label: "Shift+C", aria: "Shift+C" },
+        retranslate: { label: "R", aria: "R Control+Q" },
+        close: { label: "Esc", aria: "Escape" },
+      })
+      expect(getComposerPanelShortcutHints("mac")).toEqual({
+        apply: { label: "Enter", aria: "Enter" },
+        copy: { label: "C", aria: "C Meta+C" },
+        copyBack: { label: "⇧C", aria: "Shift+C" },
+        retranslate: { label: "R", aria: "R Control+Q" },
+        close: { label: "Esc", aria: "Escape" },
+      })
+
+      expect(
+        getComposerPanelShortcut(new KeyboardEvent("keydown", { key: "Enter" }), "windows"),
+      ).toBe("apply")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "Enter", shiftKey: true }),
+          "windows",
+        ),
+      ).toBeUndefined()
+
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC" }),
+          "windows",
+        ),
+      ).toBe("copy")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "C", code: "KeyC", shiftKey: true }),
+          "windows",
+        ),
+      ).toBe("copy-back")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true }),
+          "windows",
+        ),
+      ).toBe("copy-mod")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", metaKey: true }),
+          "windows",
+        ),
+      ).toBeUndefined()
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", metaKey: true }),
+          "mac",
+        ),
+      ).toBe("copy-mod")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true }),
+          "mac",
+        ),
+      ).toBeUndefined()
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", altKey: true }),
+          "windows",
+        ),
+      ).toBeUndefined()
+
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "r", code: "KeyR" }),
+          "windows",
+        ),
+      ).toBe("retranslate")
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "r", code: "KeyR", ctrlKey: true }),
+          "windows",
+        ),
+      ).toBeUndefined()
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "r", code: "KeyR", metaKey: true }),
+          "mac",
+        ),
+      ).toBeUndefined()
+
+      expect(
+        getComposerPanelShortcut(
+          new KeyboardEvent("keydown", { key: "c", code: "KeyC", isComposing: true }),
+          "windows",
+        ),
+      ).toBeUndefined()
     })
   })
 
@@ -332,6 +430,57 @@ describe("content/composer-format", () => {
       expect(rendered.html).toContain('<span data-member-id="U1">@Alice</span>')
       expect(rendered.html).toContain("@AliceSmith")
       expect(rendered.html).toContain("const unclosed = true")
+    })
+
+    it("does not corrupt tokenized code/links when a preserved token is numeric and resists markdown link ReDoS", () => {
+      const rendered = markdownToComposerHtml(
+        "Check `alpha` and [Docs](https://example.com) with 0 and 1",
+        [
+          {
+            text: "0",
+            html: '<img class="c-emoji" alt="0" data-stringify-emoji=":zero:" src="https://a.slack-edge.com/zero.png" />',
+          },
+          {
+            text: "1",
+            html: '<img class="c-emoji" alt="1" data-stringify-emoji=":one:" src="https://a.slack-edge.com/one.png" />',
+          },
+        ],
+      )
+
+      expect(rendered.html).toContain("<code>alpha</code>")
+      expect(rendered.html).toContain('<a href="https://example.com">Docs</a>')
+      expect(rendered.html).toContain('data-stringify-emoji=":zero:"')
+      expect(rendered.html).toContain('data-stringify-emoji=":one:"')
+      expect(rendered.html).not.toContain("\uE000")
+      expect(rendered.html).not.toContain("\uE001")
+
+      const unclosedLink = `[doc](https://${"a".repeat(200)} `
+      const repeatedBrackets = "[a".repeat(500)
+      const start = performance.now()
+      expect(extractUrlsFromMarkdown(unclosedLink).size).toBe(1)
+      expect(extractUrlsFromMarkdown(repeatedBrackets).size).toBe(0)
+      markdownToComposerHtml(unclosedLink)
+      markdownToComposerHtml(repeatedBrackets)
+      expect(performance.now() - start).toBeLessThan(100)
+    })
+
+    it("renders 3+ backtick inline code, resists PUA token injection, and parses extractPlainTextFromHtml in an inert document", () => {
+      const triple = markdownToComposerHtml("Use ```a``b``` here")
+      expect(triple.html).toBe("Use <code>a``b</code> here")
+      expect(triple.plainText).toBe("Use a``b here")
+
+      const pua = markdownToComposerHtml("Keep \uE0000\uE001 and \uE00099\uE001 with `ok`")
+      expect(pua.html).toBe("Keep \uE0000\uE001 and \uE00099\uE001 with <code>ok</code>")
+      expect(pua.plainText).toBe("Keep \uE0000\uE001 and \uE00099\uE001 with ok")
+
+      const createElementSpy = vi.spyOn(document, "createElement")
+      const extracted = extractPlainTextFromHtml(
+        '<p>Hello <img alt=":wave:" src="https://evil.invalid/track.png" onerror="window.__xss=1"> world</p>',
+      )
+      expect(extracted).toBe("Hello :wave: world")
+      expect(createElementSpy).not.toHaveBeenCalled()
+      expect((window as unknown as { __xss?: unknown }).__xss).toBeUndefined()
+      createElementSpy.mockRestore()
     })
   })
 })

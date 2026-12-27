@@ -280,4 +280,54 @@ describe("background/summary-service", () => {
       details: { errorName: "TypeError" },
     })
   })
+
+  it("uses trimmed model and apiKey consistently across logs and error messages", async () => {
+    getChromeMock().storage.local.__seed({
+      "provider-settings": {
+        ...DEFAULT_PROVIDER_SETTINGS,
+        extensionEnabled: true,
+        privacyConsent: true,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "  sk-padded-summary-key  ",
+        model: "  gpt-4o-mini  ",
+      },
+    })
+
+    const { summarizeThread } = await import("../../src/background/summary-service")
+
+    providerRequestMock.mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+    await expect(summarizeThread([])).rejects.toThrow("Thread summary failed (502).")
+    let logs = await getLogs()
+    expect(logs[0]?.details?.model).toBe("gpt-4o-mini")
+
+    providerRequestMock.mockResolvedValueOnce(new Response("{truncated", { status: 200 }))
+    await expect(summarizeThread([])).rejects.toThrow(
+      "gpt-4o-mini returned an invalid or truncated API response.",
+    )
+    logs = await getLogs()
+    expect(logs[0]?.details?.model).toBe("gpt-4o-mini")
+
+    providerRequestMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ choices: [{ message: { content: "Clean summary." } }] }), {
+        status: 200,
+      }),
+    )
+    await expect(summarizeThread([])).resolves.toBe("Clean summary.")
+    logs = await getLogs()
+    expect(logs[0]?.details?.model).toBe("gpt-4o-mini")
+
+    getChromeMock().storage.local.__seed({
+      "provider-settings": {
+        ...DEFAULT_PROVIDER_SETTINGS,
+        extensionEnabled: true,
+        privacyConsent: true,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-valid-key",
+        model: "gpt-4o\r\nmini",
+      },
+    })
+    await expect(summarizeThread([])).rejects.toThrow(
+      "Model name contains invalid control characters.",
+    )
+  })
 })

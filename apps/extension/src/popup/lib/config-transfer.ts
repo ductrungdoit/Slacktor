@@ -1,5 +1,9 @@
-import { toLanguage } from "../../shared/languages"
-import { type ProviderSettings, validateProviderBaseUrl } from "../../shared/settings"
+import { resolveQuickLanguages, toLanguage } from "../../shared/languages"
+import {
+  hasControlCharacters,
+  type ProviderSettings,
+  validateProviderBaseUrl,
+} from "../../shared/settings"
 import { APP_VERSION, CONFIG_SCHEMA_RESET_VERSION, isVersionAtLeast } from "../../shared/version"
 
 const MAX_IMPORT_JSON_CHARS = 65_536
@@ -76,9 +80,15 @@ export function parseImportedConfig(text: string): ExportedConfig {
   if (apiKey.length > MAX_API_KEY_CHARS) {
     throw new Error("API key in configuration is too long.")
   }
+  if (hasControlCharacters(apiKey)) {
+    throw new Error("API key contains invalid control characters.")
+  }
   const model = rawSettings.model.trim()
   if (model.length > MAX_MODEL_CHARS) {
     throw new Error("Model name in configuration is too long.")
+  }
+  if (hasControlCharacters(model)) {
+    throw new Error("Model name contains invalid control characters.")
   }
   const providerTargetLanguage = toLanguage(rawSettings.targetLanguage)
   if (!providerTargetLanguage) {
@@ -95,12 +105,20 @@ export function parseImportedConfig(text: string): ExportedConfig {
   const rawBackLanguage = value.quickTranslator.backTranslationLanguage
   const quickBackTranslationLanguage =
     rawBackLanguage === undefined
-      ? providerTargetLanguage
+      ? toLanguage(
+          resolveQuickLanguages({
+            storedTarget: quickTargetLanguage,
+            fallbackBack: providerTargetLanguage,
+          }).backTranslationLanguage,
+        )
       : typeof rawBackLanguage === "string"
         ? toLanguage(rawBackLanguage)
         : undefined
   if (!quickTargetLanguage || !quickBackTranslationLanguage) {
     throw new Error("Quick Translator language is invalid.")
+  }
+  if (quickTargetLanguage === quickBackTranslationLanguage) {
+    throw new Error("Choose different languages for Translate to and Then translate back to.")
   }
   const hasConnection = Boolean(baseUrl && apiKey && model)
   return {

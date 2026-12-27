@@ -1,5 +1,10 @@
 import { QUICK_UI_KEY, retainRecentHistory } from "../shared/quick-history"
-import { getProviderSettings, validateProviderBaseUrl } from "../shared/settings"
+import {
+  getProviderSettings,
+  hasConfiguredProvider,
+  hasControlCharacters,
+  validateProviderBaseUrl,
+} from "../shared/settings"
 import {
   CORE_FORMAT_TRANSLATION_RULES,
   normalizeTranslatedLineBreaks,
@@ -182,7 +187,7 @@ export async function translateMessage(
     if (cached !== undefined) return cached
   }
 
-  if (!settings.baseUrl || !settings.apiKey || !settings.model) {
+  if (!hasConfiguredProvider(settings)) {
     throw new LocalGuardError(
       "Configure the AI provider in Slacktor options first.",
       "unconfigured",
@@ -191,6 +196,9 @@ export async function translateMessage(
   const baseUrlValidation = validateProviderBaseUrl(settings.baseUrl)
   if (!baseUrlValidation.ok) {
     throw new LocalGuardError(baseUrlValidation.error)
+  }
+  if (hasControlCharacters(settings.model.trim())) {
+    throw new LocalGuardError("Model name contains invalid control characters.")
   }
 
   const inFlightId = getRequestDedupeId(message, settings)
@@ -700,7 +708,7 @@ function pruneRecentTranslations(): void {
  * 5. Escaped quote prefixes (\> or \>>) and escaped plain-text dash lines (\---) at line start
  */
 const CLICKABLE_MASK_REGEX =
-  /(?<=^|\n)[ \t\u00A0]*\\>+[ \t\u00A0]?|(?<=^|\n)[ \t\u00A0]*\\-{3,}[ \t\u00A0]*(?=\n|$)|\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(((?:https?:\/\/|mailto:|slack:\/\/)(?:[^\s()<>"]+|\([^\s()<>"]*\))+)\)|https?:\/\/(?:[^\s()<>"'`]+|\([^\s()<>"'`]*\))+|(?:mailto:)?[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|@(?:channel|here|everyone)\b/g
+  /(?<=^|\n)[ \t\u00A0]*\\>+[ \t\u00A0]?|(?<=^|\n)[ \t\u00A0]*\\-{3,}[ \t\u00A0]*(?=\n|$)|\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(((?:https?:\/\/|mailto:|slack:\/\/)(?:[^\s()<>"]|\([^\s()<>"]*\))+)\)|https?:\/\/(?:[^\s()<>"'`]|\([^\s()<>"'`]*\))+|(?<![a-zA-Z0-9._%+-])(?:mailto:)?[a-zA-Z0-9._%+-]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}|@(?:channel|here|everyone)\b/g
 
 type MaskPlaceholderKind = "MENTION" | "CHANNEL" | "EMAIL" | "FILE" | "LINK" | "LITERAL"
 
@@ -754,7 +762,7 @@ export function unmaskClickableElements(text: string, maskMap: Map<string, strin
 }
 
 export function sanitizeContextText(text: string): string {
-  return text.replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(slack:\/\/[^)]+\)/g, "$1")
+  return text.replace(/\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(slack:\/\/[^)]+\)/g, "$1")
 }
 
 const BATCH_SYSTEM_PROMPT = [
@@ -975,13 +983,13 @@ async function executeResolvedBatch(liveItems: ResolvedTranslationBatchItem[]): 
             message: "Batch translation failed; splitting into smaller requests",
             details: {
               endpoint: baseUrlValidation.ok ? safeEndpoint(baseUrlValidation.endpoint) : undefined,
-              model: first.settings.model,
+              model: first.settings.model.trim(),
               batchSize: remainingItems.length,
               stage: "batch-fallback",
               reason: error instanceof Error ? error.name : "UnknownError",
             },
           },
-          { apiKey: first.settings.apiKey },
+          { apiKey: first.settings.apiKey.trim() },
         )
       }
     } else {
@@ -1102,15 +1110,20 @@ async function sendProviderChatCompletion(
   if (!baseUrlValidation.ok) {
     throw new LocalGuardError(baseUrlValidation.error)
   }
+  if (hasControlCharacters(settings.model.trim())) {
+    throw new LocalGuardError("Model name contains invalid control characters.")
+  }
   const endpoint = baseUrlValidation.endpoint
+  const model = settings.model.trim()
+  const apiKey = settings.apiKey.trim()
   const payload = {
-    model: settings.model,
+    model,
     messages,
     temperature: 0.2,
   }
   const commonLogDetails = {
     endpoint: safeEndpoint(endpoint),
-    model: settings.model,
+    model,
     batchSize: options.batchSize,
     mode: options.mode,
     urgent: options.bypassRateLimit,
@@ -1122,19 +1135,19 @@ async function sendProviderChatCompletion(
       message: "Translation request started",
       details: commonLogDetails,
     },
-    { apiKey: settings.apiKey },
+    { apiKey },
   )
 
   let response: Response
   try {
-    response = await providerRequest(endpoint, settings.apiKey, payload, {
+    response = await providerRequest(endpoint, apiKey, payload, {
       signal: options.signal,
       onRetryStateChange: options.onRetryStateChange,
       bypassRateLimit: options.bypassRateLimit,
     })
   } catch (error) {
     const rawMessage = error instanceof Error ? error.message : "Translation network request failed"
-    const safeMessage = redactSecrets(rawMessage, settings.apiKey)
+    const safeMessage = redactSecrets(rawMessage, apiKey)
     if (!options.signal?.aborted && !isAbortError(error)) {
       await writeLog(
         {
@@ -1143,13 +1156,13 @@ async function sendProviderChatCompletion(
           message: safeMessage,
           details: {
             endpoint: safeEndpoint(endpoint),
-            model: settings.model,
+            model,
             mode: options.mode,
             errorName:
               error instanceof Error || error instanceof DOMException ? error.name : "UnknownError",
           },
         },
-        { apiKey: settings.apiKey },
+        { apiKey },
       )
     }
     if (
@@ -1171,12 +1184,12 @@ async function sendProviderChatCompletion(
         message: `AI request failed (${response.status})`,
         details: {
           endpoint: safeEndpoint(endpoint),
-          model: settings.model,
+          model,
           status: response.status,
           mode: options.mode,
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
     throw new Error(`AI request failed (${response.status})`)
   }
@@ -1200,12 +1213,12 @@ async function sendProviderChatCompletion(
             errorName,
           },
         },
-        { apiKey: settings.apiKey },
+        { apiKey },
       )
     }
     if (error instanceof SyntaxError) {
       throw new Error(
-        `${settings.model} returned an invalid or truncated API response. Check the provider endpoint or retry.`,
+        `${model} returned an invalid or truncated API response. Check the provider endpoint or retry.`,
         { cause: error },
       )
     }
@@ -1232,9 +1245,9 @@ async function sendProviderChatCompletion(
           ...meta,
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
-    throw new ProviderTruncatedError(formatTruncationError(settings.model, meta))
+    throw new ProviderTruncatedError(formatTruncationError(model, meta))
   }
 
   return {
@@ -1255,6 +1268,8 @@ async function performSingleTranslationRequest(
   },
 ): Promise<string> {
   const settings = item.settings
+  const model = settings.model.trim()
+  const apiKey = settings.apiKey.trim()
   const maskMap = new Map<string, string>()
   const userPrompt = buildSingleUserPrompt(item, maskMap)
   const maskedSource = maskClickableElements(item.message.sourceText, new Map<string, string>())
@@ -1288,7 +1303,7 @@ async function performSingleTranslationRequest(
         message: "AI provider returned no translation",
         details: {
           endpoint: safeEndpoint(completion.endpoint),
-          model: settings.model,
+          model,
           status: completion.status,
           stage: "empty-content",
           finishReason: completion.finishReason,
@@ -1296,11 +1311,9 @@ async function performSingleTranslationRequest(
           mode: "single",
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
-    throw new Error(
-      formatEmptyTranslationError(settings.model, completion.finishReason, completion.meta),
-    )
+    throw new Error(formatEmptyTranslationError(model, completion.finishReason, completion.meta))
   }
 
   if (isSuspectedSilentTruncation(maskedSource, unwrapped, completion.meta.completionTokens)) {
@@ -1313,7 +1326,7 @@ async function performSingleTranslationRequest(
         message: "AI provider returned suspiciously truncated output",
         details: {
           endpoint: safeEndpoint(completion.endpoint),
-          model: settings.model,
+          model,
           status: completion.status,
           stage: "suspected-truncation",
           finishReason: completion.finishReason,
@@ -1322,10 +1335,10 @@ async function performSingleTranslationRequest(
           mode: "single",
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
     throw new Error(
-      `Translation from ${settings.model} was incomplete (${tokens} output tokens consumed for ${unwrapped.length} ${charLabel}). Hidden reasoning may have exhausted the model's output limit — try a different model.`,
+      `Translation from ${model} was incomplete (${tokens} output tokens consumed for ${unwrapped.length} ${charLabel}). Hidden reasoning may have exhausted the model's output limit — try a different model.`,
     )
   }
 
@@ -1342,7 +1355,7 @@ async function performSingleTranslationRequest(
         message: "AI provider returned no translation",
         details: {
           endpoint: safeEndpoint(completion.endpoint),
-          model: settings.model,
+          model,
           status: completion.status,
           stage: "empty-content",
           finishReason: completion.finishReason,
@@ -1350,11 +1363,9 @@ async function performSingleTranslationRequest(
           mode: "single",
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
-    throw new Error(
-      formatEmptyTranslationError(settings.model, completion.finishReason, completion.meta),
-    )
+    throw new Error(formatEmptyTranslationError(model, completion.finishReason, completion.meta))
   }
 
   await writeLog(
@@ -1364,7 +1375,7 @@ async function performSingleTranslationRequest(
       message: "Translation request completed",
       details: {
         endpoint: safeEndpoint(completion.endpoint),
-        model: settings.model,
+        model,
         status: completion.status,
         batchSize: 1,
         mode: "single",
@@ -1372,7 +1383,7 @@ async function performSingleTranslationRequest(
         ...(completion.finishReason ? { finishReason: completion.finishReason } : {}),
       },
     },
-    { apiKey: settings.apiKey },
+    { apiKey },
   )
   return finalTranslation
 }
@@ -1386,6 +1397,8 @@ async function performTranslationRequest(
   const first = items[0]
   if (!first) return new Map()
   const settings = first.settings
+  const model = settings.model.trim()
+  const apiKey = settings.apiKey.trim()
   const itemMasks = new Map<string, Map<string, string>>()
   for (const item of items) {
     itemMasks.set(item.id, new Map<string, string>())
@@ -1427,7 +1440,7 @@ async function performTranslationRequest(
           message: "Failed to parse batch translation JSON",
           details: {
             endpoint: safeEndpoint(completion.endpoint),
-            model: settings.model,
+            model,
             status: completion.status,
             stage: "content-json",
             finishReason: completion.finishReason,
@@ -1438,7 +1451,7 @@ async function performTranslationRequest(
             errorName,
           },
         },
-        { apiKey: settings.apiKey },
+        { apiKey },
       )
     }
     throw error
@@ -1459,7 +1472,7 @@ async function performTranslationRequest(
       message: "Translation request completed",
       details: {
         endpoint: safeEndpoint(completion.endpoint),
-        model: settings.model,
+        model,
         status: completion.status,
         batchSize: items.length,
         mode: "batch",
@@ -1467,7 +1480,7 @@ async function performTranslationRequest(
         ...(completion.finishReason ? { finishReason: completion.finishReason } : {}),
       },
     },
-    { apiKey: settings.apiKey },
+    { apiKey },
   )
   return translations
 }
@@ -1734,9 +1747,21 @@ function sanitizeJsonStrings(json: string): string {
       continue
     }
     if (character === '"') {
-      const remainder = json.slice(index + 1)
-      const nextToken = remainder.match(/\S/)?.[0]
-      const commaEndsString = nextToken === "," && /^\s*,\s*(?:["{]|$)/.test(remainder)
+      let look = index + 1
+      while (look < json.length && isJsonWhitespace(json.charCodeAt(look))) {
+        look += 1
+      }
+      const nextToken = look < json.length ? json[look] : undefined
+      let commaEndsString = false
+      if (nextToken === ",") {
+        let afterComma = look + 1
+        while (afterComma < json.length && isJsonWhitespace(json.charCodeAt(afterComma))) {
+          afterComma += 1
+        }
+        const afterCommaChar = afterComma < json.length ? json[afterComma] : undefined
+        commaEndsString =
+          afterCommaChar === undefined || afterCommaChar === '"' || afterCommaChar === "{"
+      }
       if (nextToken === undefined || commaEndsString || ["}", "]", ":"].includes(nextToken)) {
         result += character
         inString = false
@@ -1750,4 +1775,8 @@ function sanitizeJsonStrings(json: string): string {
     result += codePoint <= 0x1f ? `\\u${codePoint.toString(16).padStart(4, "0")}` : character
   }
   return result
+}
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
 }

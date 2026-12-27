@@ -35,14 +35,12 @@ describe("site/components/SiteLayout", () => {
     )
     expect(screen.getByRole("link", { name: "About" })).toHaveAttribute("aria-current", "page")
     expect(screen.getByRole("link", { name: "GitHub" })).toHaveAttribute("href", REPOSITORY_URL)
-    expect(screen.getByRole("link", { name: "Report an issue" })).toHaveAttribute(
-      "href",
-      ISSUES_URL,
-    )
-    expect(screen.getByRole("link", { name: "Contact" })).toHaveAttribute(
-      "href",
-      `mailto:${CONTACT_EMAIL}`,
-    )
+    const reportLink = screen.getByRole("link", { name: "Report an issue" })
+    const contactLink = screen.getByRole("link", { name: "Contact" })
+    expect(reportLink).toHaveAttribute("href", ISSUES_URL)
+    expect(reportLink.className).toContain("focus-visible:ring")
+    expect(contactLink).toHaveAttribute("href", `mailto:${CONTACT_EMAIL}`)
+    expect(contactLink.className).toContain("focus-visible:ring")
 
     expect(screen.getByRole("heading", { level: 1, name: "About Slacktor" })).toBeInTheDocument()
     expect(screen.getByText("Details about the extension.")).toBeInTheDocument()

@@ -39,3 +39,46 @@ export function getLanguageCode(name: string): string | undefined {
   const language = toLanguage(name)
   return language ? LANGUAGE_CODES[language] : undefined
 }
+
+function getDistinctFallbackLanguage(otherLanguage: string): Language {
+  const normalizedOther = otherLanguage.trim().toLowerCase()
+  if (normalizedOther !== Language.English.toLowerCase()) return Language.English
+  return DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE
+}
+
+/**
+ * Resolves Quick Translator / Composer language defaults without creating a
+ * same-language conflict when the user's Settings targetLanguage matches the
+ * default Quick targetLanguage (e.g., both Japanese).
+ */
+export function resolveQuickLanguages(options: {
+  storedTarget?: unknown
+  storedBack?: unknown
+  fallbackBack?: unknown
+}): { targetLanguage: string; backTranslationLanguage: string } {
+  const explicitTarget =
+    typeof options.storedTarget === "string" && options.storedTarget.trim()
+      ? options.storedTarget.trim()
+      : undefined
+  const explicitBack =
+    typeof options.storedBack === "string" && options.storedBack.trim()
+      ? options.storedBack.trim()
+      : undefined
+  const fallbackBack =
+    typeof options.fallbackBack === "string" && options.fallbackBack.trim()
+      ? options.fallbackBack.trim()
+      : DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE
+
+  let targetLanguage = explicitTarget ?? DEFAULT_QUICK_TARGET_LANGUAGE
+  let backTranslationLanguage = explicitBack ?? fallbackBack
+
+  if (targetLanguage.toLowerCase() === backTranslationLanguage.toLowerCase()) {
+    if (!explicitTarget) {
+      targetLanguage = getDistinctFallbackLanguage(backTranslationLanguage)
+    } else if (!explicitBack) {
+      backTranslationLanguage = getDistinctFallbackLanguage(targetLanguage)
+    }
+  }
+
+  return { targetLanguage, backTranslationLanguage }
+}

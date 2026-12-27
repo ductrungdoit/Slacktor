@@ -14,6 +14,39 @@ export type ChangelogRelease = {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "0.2.2",
+    summary:
+      "Keyboard shortcuts inside the Slack message box popover, session-persisted Provider settings drafts with one-click discard, accessibility and contrast upgrades across the popup and Slack overlays, and wide security, formatting, and reliability fixes.",
+    sections: [
+      {
+        title: "New",
+        items: [
+          "Keyboard shortcuts inside the Slack message box translation popover: press Enter to apply the translation, C (or ⌘C / Ctrl+C without a text selection) to copy it, Shift+C (⇧C on macOS) to copy the back translation, R to translate again, and Esc to close.",
+          "Unsaved edits in Settings > Provider are preserved in Chrome session storage across popup closes, reopen directly to the Settings tab, and can be cleared with a new Discard button in the unsaved-changes banner.",
+        ],
+      },
+      {
+        title: "Improved",
+        items: [
+          "Accessibility and visual contrast across the popup, Slack overlays, and docs site: stronger warning, tab, toast, and status contrast, visible keyboard focus rings, arrow-key navigation for the theme selector, proper dialog descriptions and landmarks, and keyboard-accessible history deletion.",
+          "Popup and embedded documentation pages pin the Inter base font size so Chrome's default extension stylesheet no longer shrinks text.",
+          "Hardened provider validation, configuration import, and extension messaging by rejecting control characters in endpoints, models, and API keys, enforcing length and import file-size limits, scoping request cancellations per tab, and validating incoming extension payloads.",
+          "Rewrote code-block, inline-code, link, and JSON sanitization parsers to run in linear time with collision-safe delimiters and support for arbitrary backtick lengths.",
+          "Updated the Privacy Policy to document temporary Chrome session storage for unsaved Provider form drafts.",
+        ],
+      },
+      {
+        title: "Fixed",
+        items: [
+          "Slack message box button placement adapts reliably to Slack's send-button toolbar changes and top banners, ignores inert inputs, hides stale tooltips on scroll, resize, or state changes, and restores popover focus after fallback copy or apply errors.",
+          "Quick Translator and Slack message box language defaults automatically avoid same-language conflicts when Settings > Target language matches the default Quick Translator language, and configuration import rejects identical target and back-translation languages.",
+          "Disabling Slacktor, stopping translations, or clearing cache and context now aborts in-flight thread summary refreshes immediately, cleans up Slack theme observers on shutdown, and avoids starting requests that were already cancelled.",
+          "Slack mrkdwn bare links, HTML entities inside link labels and query strings, whitespace-only provider credentials, and preserved tokens containing short numbers render and validate cleanly.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.1",
     summary:
       "Rich formatting, footer placement, and a keyboard shortcut for Slack message box drafts, an independent back-translation language picker, more resilient translation, stronger security and log privacy, and wide reliability fixes.",

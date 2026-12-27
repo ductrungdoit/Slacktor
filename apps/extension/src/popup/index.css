@@ -15,6 +15,15 @@
   }
 }
 
+/* Chrome injects an unlayered `body { font-family: system-ui; font-size: 75% }`
+   stylesheet into chrome-extension:// pages (this popup included). Layered
+   rules always lose to it, so pin the base font here, unlayered and with
+   higher specificity. */
+html body {
+  font-family: var(--font-sans);
+  font-size: 1rem;
+}
+
 /* Popup window sizing: fixed footprint, internal scroll per tab instead of the
    old 350px -> 600px view-swap resize. Must match the root div's h-150 w-90
    in App.tsx. overflow: hidden keeps the browser from ever adding its own

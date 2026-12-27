@@ -1,5 +1,7 @@
 import {
   collapseListBlankLines,
+  createSafeTokenDelimiter,
+  maskFencedCodeBlocks,
   PLAIN_TEXT_BULLET_LINE_REGEX,
   SLACK_FORMAT_MARKERS,
   wrapCodeFence,
@@ -730,8 +732,6 @@ function getListItemPrefix(node: HTMLElement): string {
   return `${indentSpaces}${SLACK_FORMAT_MARKERS.bullet} `
 }
 
-const REAL_DIVIDER_SENTINEL = "\uE002DIVIDER\uE003"
-
 function escapeLeadingPlainQuotes(text: string): string {
   return text
     .split("\n")
@@ -740,16 +740,19 @@ function escapeLeadingPlainQuotes(text: string): string {
 }
 
 function escapePlainDividerLines(text: string): string {
-  return text.replace(
-    /(`{3,})[\s\S]*?\1|(^|\n)([ \t\u00A0]*)(-{3,})([ \t\u00A0]*)(?=\n|$)/g,
-    (match, fence?: string, prefix?: string, indent?: string, dashes?: string, trail?: string) => {
-      if (fence) return match
-      return `${prefix ?? ""}${indent ?? ""}\\${dashes ?? ""}${trail ?? ""}`
-    },
-  )
+  const { masked, restore } = maskFencedCodeBlocks(text)
+  const escaped = masked.replace(/(^|\n)([ \t\u00A0]*)(-{3,})([ \t\u00A0]*)(?=\n|$)/g, "$1$2\\$3$4")
+  return restore(escaped)
 }
 
 function extractStructuredText(root: HTMLElement): string {
+  const { prefix: dividerPrefix, suffix: dividerSuffix } = createSafeTokenDelimiter(
+    root.textContent ?? "",
+    "\uE002",
+    "\uE003",
+  )
+  const realDividerSentinel = `${dividerPrefix}DIVIDER${dividerSuffix}`
+
   const visit = (node: Node, insidePre = false, insideCode = false, quoteDepth = 0): string => {
     if (node instanceof Text) {
       return node.data
@@ -777,7 +780,7 @@ function extractStructuredText(root: HTMLElement): string {
     }
 
     if (node.tagName === "HR" || node.getAttribute("data-qa") === DATA_QA_RICH_TEXT_DIVIDER) {
-      return `\n${REAL_DIVIDER_SENTINEL}\n`
+      return `\n${realDividerSentinel}\n`
     }
 
     if (
@@ -994,7 +997,7 @@ function extractStructuredText(root: HTMLElement): string {
   )
   const textWithQuotes = !hasQuoteInRoot ? escapeLeadingPlainQuotes(raw) : raw
   const textWithEscapedDividers = escapePlainDividerLines(textWithQuotes).replaceAll(
-    REAL_DIVIDER_SENTINEL,
+    realDividerSentinel,
     "---",
   )
   const normalizedLists = collapseListBlankLines(
@@ -1645,7 +1648,7 @@ function getMessageSkipReason(
   // Fallback regex check if neither main textContainer nor card contentNode is matched
   const withoutSyntheticHeaders = trimmed.replace(/^>[ \t]*↳[^\n]*$/gm, "")
   const noUrls = withoutSyntheticHeaders
-    .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|mailto:|slack:\/\/)[^\s)]+\)/g, "")
+    .replace(/\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\((?:https?:\/\/|mailto:|slack:\/\/)[^\s)]+\)/g, "")
     .replace(/https?:\/\/\S+/gi, "")
     .trim()
   const noMentions = noUrls

@@ -18,6 +18,11 @@ describe("popup/components/PrivacyConsentDialog", () => {
     const link = screen.getByRole("link", { name: "Privacy Policy" })
     expect(link).toHaveAttribute("href", PRIVACY_POLICY_URL)
 
+    const dialog = screen.getByRole("dialog", { name: "Slack data disclosure" })
+    expect(dialog).toHaveAccessibleDescription(
+      /Slacktor reads user messages displayed in Slack Web/,
+    )
+
     const enableButton = screen.getByRole("button", { name: "Enable Slack translation" })
     expect(enableButton).toBeDisabled()
 

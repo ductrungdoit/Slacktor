@@ -97,7 +97,7 @@ const ToastClose = React.forwardRef<
   <ToastPrimitives.Close
     ref={ref}
     className={cn(
-      "absolute top-2.5 right-2 rounded-sm p-0.5 opacity-60 transition-opacity hover:opacity-100 focus:opacity-100 focus:ring-1 focus:ring-current focus:outline-none",
+      "absolute top-2.5 right-2 rounded-sm p-0.5 opacity-80 transition-opacity hover:opacity-100 focus:opacity-100 focus:ring-1 focus:ring-current focus:outline-none",
       className,
     )}
     aria-label="Dismiss notification"
@@ -127,7 +127,7 @@ const ToastDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <ToastPrimitives.Description
     ref={ref}
-    className={cn("text-xs opacity-85", className)}
+    className={cn("text-xs opacity-95", className)}
     {...props}
   />
 ))

@@ -10,11 +10,14 @@ import type {
 import {
   DEFAULT_PROVIDER_SETTINGS,
   getProviderSettings,
+  hasConfiguredProvider,
+  hasControlCharacters,
   type ProviderSettings,
   validateProviderBaseUrl,
 } from "../shared/settings"
 import { composerTranslate } from "./composer-translation-service"
 import {
+  abortAllSummaryRefreshes,
   buildThreadContextPlan,
   clearContextStore,
   clearThreadSummaries,
@@ -43,6 +46,10 @@ const slackTranslationStats = new Map<number, SlackTranslationStats>()
 const activeTranslationRequests = new Map<number, Set<AbortController>>()
 const translationRequestsById = new Map<string, AbortController>()
 const pendingApiStartedByTab = new Map<number, Set<string>>()
+
+function getTranslationRequestKey(tabId: number | undefined, requestId: string): string {
+  return `${tabId ?? "ext"}:${requestId}`
+}
 
 function notifyTabTranslationApiStarted(
   tabId: number | undefined,
@@ -77,8 +84,13 @@ let providerRuntimeStatus: ProviderRuntimeStatus = {
   message: "Provider is not configured",
 }
 
-void chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
-void updateActionBadge()
+void Promise.resolve(
+  chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }),
+).catch(() => undefined)
+void Promise.resolve(
+  chrome.storage.session?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }),
+).catch(() => undefined)
+void updateActionBadge().catch(() => undefined)
 
 async function broadcastToSlackTabs(message: ContentRequest): Promise<void> {
   const tabs = await chrome.tabs.query({ url: "https://app.slack.com/*" })
@@ -101,6 +113,7 @@ function abortAllActiveTranslations(reason: string): void {
   translationRequestsById.clear()
   slackTranslationStats.clear()
   pendingApiStartedByTab.clear()
+  abortAllSummaryRefreshes(reason)
 }
 
 let activeMigrationTask: Promise<void> | undefined
@@ -152,8 +165,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       Partial<ProviderSettings> | undefined
     const prev = { ...DEFAULT_PROVIDER_SETTINGS, ...oldSettings }
     const next = { ...DEFAULT_PROVIDER_SETTINGS, ...newSettings }
-    const prevConfigured = Boolean(prev.baseUrl && prev.apiKey && prev.model)
-    const nextConfigured = Boolean(next.baseUrl && next.apiKey && next.model)
+    const prevConfigured = hasConfiguredProvider(prev)
+    const nextConfigured = hasConfiguredProvider(next)
     const credentialsChanged =
       prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey || prev.model !== next.model
 
@@ -174,7 +187,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       )
     }
 
-    void updateActionBadge()
+    void updateActionBadge().catch(() => undefined)
 
     const corePublicSettingsChanged =
       prev.extensionEnabled !== next.extensionEnabled ||
@@ -191,11 +204,11 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       corePublicSettingsChanged ||
       (!shouldForceRetranslate && prev.targetLanguage !== next.targetLanguage)
     ) {
-      void broadcastToSlackTabs({ type: "public-settings-changed" })
+      void broadcastToSlackTabs({ type: "public-settings-changed" }).catch(() => undefined)
     }
 
     if (shouldForceRetranslate) {
-      void broadcastToSlackTabs({ type: "retranslate-visible", force: true })
+      void broadcastToSlackTabs({ type: "retranslate-visible", force: true }).catch(() => undefined)
     }
   }
 })
@@ -269,6 +282,44 @@ function getErrorName(error: unknown): string {
   return error instanceof Error || error instanceof DOMException ? error.name : "UnknownError"
 }
 
+function isValidRawSlackMessage(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false
+  const candidate = value as Record<string, unknown>
+  return (
+    typeof candidate.messageId === "string" &&
+    candidate.messageId.length > 0 &&
+    typeof candidate.sourceText === "string" &&
+    Boolean(candidate.author && typeof candidate.author === "object")
+  )
+}
+
+function isValidThreadContextPlan(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const candidate = value as Record<string, unknown>
+  if (!Array.isArray(candidate.recentMessages)) return false
+  if (candidate.summary !== undefined && typeof candidate.summary !== "string") return false
+  if (
+    candidate.channelBridgeMessages !== undefined &&
+    !Array.isArray(candidate.channelBridgeMessages)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isValidComposerThread(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const candidate = value as Record<string, unknown>
+  return (
+    typeof candidate.conversationId === "string" &&
+    candidate.conversationId.length > 0 &&
+    (candidate.workspaceId === undefined || typeof candidate.workspaceId === "string") &&
+    (candidate.threadRootTs === undefined || typeof candidate.threadRootTs === "string")
+  )
+}
+
 chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendResponse) => {
   if (!request || typeof request !== "object" || typeof request.type !== "string") {
     return false
@@ -284,7 +335,7 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
         const response: PublicSettings = {
           extensionEnabled: settings.extensionEnabled,
           targetLanguage: settings.targetLanguage,
-          configured: Boolean(settings.baseUrl && settings.apiKey && settings.model),
+          configured: hasConfiguredProvider(settings),
           autoTranslate: settings.autoTranslate,
           showTranslations: settings.showTranslations,
           privacyConsent: settings.privacyConsent,
@@ -316,6 +367,10 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   }
 
   if (request.type === "translate") {
+    if (!isValidRawSlackMessage(request.message) || !isValidThreadContextPlan(request.context)) {
+      sendResponse({ ok: false, error: "Invalid message payload." } satisfies TranslateResponse)
+      return false
+    }
     const tabId = _sender.tab?.id
     const controller = new AbortController()
     if (tabId !== undefined) {
@@ -323,7 +378,11 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
       controllers.add(controller)
       activeTranslationRequests.set(tabId, controllers)
     }
-    if (request.requestId) translationRequestsById.set(request.requestId, controller)
+    const requestKey =
+      typeof request.requestId === "string" && request.requestId
+        ? getTranslationRequestKey(tabId, request.requestId)
+        : undefined
+    if (requestKey) translationRequestsById.set(requestKey, controller)
     let settingsApiKey: string | undefined
     let requestRetrying = false
     const handleRetryStateChange = (retrying: boolean) => {
@@ -376,7 +435,7 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
         )
         return {
           translation,
-          configured: Boolean(settings.baseUrl && settings.apiKey && settings.model),
+          configured: hasConfiguredProvider(settings),
         }
       })
       .then(({ translation, configured }) => {
@@ -392,28 +451,36 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
         sendResponse({ ok: false, error: message, cancelled } satisfies TranslateResponse)
       })
       .finally(() => {
+        handleRetryStateChange(false)
         if (tabId !== undefined) {
           const controllers = activeTranslationRequests.get(tabId)
           controllers?.delete(controller)
           if (controllers?.size === 0) activeTranslationRequests.delete(tabId)
         }
-        if (request.requestId && translationRequestsById.get(request.requestId) === controller) {
-          translationRequestsById.delete(request.requestId)
+        if (requestKey && translationRequestsById.get(requestKey) === controller) {
+          translationRequestsById.delete(requestKey)
         }
       })
     return true
   }
 
   if (request.type === "cancel-translation") {
-    translationRequestsById
-      .get(request.requestId)
-      ?.abort(new DOMException("Translation no longer visible.", "AbortError"))
-    translationRequestsById.delete(request.requestId)
+    if (typeof request.requestId === "string" && request.requestId) {
+      const requestKey = getTranslationRequestKey(_sender.tab?.id, request.requestId)
+      translationRequestsById
+        .get(requestKey)
+        ?.abort(new DOMException("Translation no longer visible.", "AbortError"))
+      translationRequestsById.delete(requestKey)
+    }
     sendResponse({ ok: true })
     return false
   }
 
   if (request.type === "observe-message") {
+    if (!isValidRawSlackMessage(request.message)) {
+      sendResponse({ ok: false })
+      return false
+    }
     let settingsApiKey: string | undefined
     void getProviderSettings()
       .then(async (settings) => {
@@ -486,6 +553,10 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   }
 
   if (request.type === "get-thread-context") {
+    if (!isValidRawSlackMessage(request.message)) {
+      sendResponse({ recentMessages: [] })
+      return false
+    }
     let settingsApiKey: string | undefined
     void getProviderSettings()
       .then(async (settings) => {
@@ -522,7 +593,7 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
         if (!settings.privacyConsent) {
           throw new LocalGuardError("Accept the privacy notice in the Slacktor popup first.")
         }
-        const source = request.text.trim()
+        const source = typeof request.text === "string" ? request.text.trim() : ""
         if (!source) throw new LocalGuardError("Write a message first.")
         const result = await quickTranslate(
           source,
@@ -565,6 +636,13 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   }
 
   if (request.type === "composer-translate") {
+    if (typeof request.text !== "string" || !isValidComposerThread(request.thread)) {
+      sendResponse({
+        ok: false,
+        error: "Invalid composer translation payload.",
+      } satisfies ComposerTranslateResponse)
+      return false
+    }
     const tabId = _sender.tab?.id
     const controller = new AbortController()
     if (tabId !== undefined) {
@@ -572,7 +650,11 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
       controllers.add(controller)
       activeTranslationRequests.set(tabId, controllers)
     }
-    translationRequestsById.set(request.requestId, controller)
+    const requestKey =
+      typeof request.requestId === "string" && request.requestId
+        ? getTranslationRequestKey(tabId, request.requestId)
+        : undefined
+    if (requestKey) translationRequestsById.set(requestKey, controller)
     void ensureCacheMigrated()
       .then(() => {
         if (controller.signal.aborted) {
@@ -602,8 +684,8 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
           controllers?.delete(controller)
           if (controllers?.size === 0) activeTranslationRequests.delete(tabId)
         }
-        if (translationRequestsById.get(request.requestId) === controller) {
-          translationRequestsById.delete(request.requestId)
+        if (requestKey && translationRequestsById.get(requestKey) === controller) {
+          translationRequestsById.delete(requestKey)
         }
       })
     return true
@@ -630,12 +712,20 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
 
   if (request.type === "update-slack-translation-stats") {
     if (_sender.tab?.id !== undefined) {
+      const waiting =
+        typeof request.waiting === "number" && Number.isFinite(request.waiting)
+          ? Math.max(0, Math.floor(request.waiting))
+          : 0
+      const active =
+        typeof request.active === "number" && Number.isFinite(request.active)
+          ? Math.max(0, Math.floor(request.active))
+          : 0
       slackTranslationStats.set(_sender.tab.id, {
-        waiting: request.waiting,
-        active: request.active,
+        waiting,
+        active,
         retrying: slackTranslationStats.get(_sender.tab.id)?.retrying ?? 0,
       })
-      void updateActionBadge()
+      void updateActionBadge().catch(() => undefined)
     }
     sendResponse({ ok: true })
     return false
@@ -674,7 +764,7 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   if (request.type === "get-provider-runtime-status") {
     void getProviderSettings()
       .then((settings) => {
-        const configured = Boolean(settings.baseUrl && settings.apiKey && settings.model)
+        const configured = hasConfiguredProvider(settings)
         if (!configured)
           sendResponse({ state: "unconfigured", message: "Provider is not configured" })
         else
@@ -699,17 +789,39 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   if (request.type === "test-provider") {
     void (async () => {
       let matchesSavedConnection = false
+      const candidateSettings = request.settings
       try {
+        if (
+          !candidateSettings ||
+          typeof candidateSettings.baseUrl !== "string" ||
+          typeof candidateSettings.model !== "string" ||
+          typeof candidateSettings.apiKey !== "string"
+        ) {
+          throw new LocalGuardError("Configure endpoint, model, and API key first.", "unconfigured")
+        }
         const saved = await getProviderSettings()
         matchesSavedConnection =
-          saved.baseUrl.trim() === request.settings.baseUrl.trim() &&
-          saved.model.trim() === request.settings.model.trim() &&
-          saved.apiKey.trim() === request.settings.apiKey.trim()
-        const baseUrlValidation = validateProviderBaseUrl(request.settings.baseUrl)
+          saved.baseUrl.trim() === candidateSettings.baseUrl.trim() &&
+          saved.model.trim() === candidateSettings.model.trim() &&
+          saved.apiKey.trim() === candidateSettings.apiKey.trim()
+        const baseUrlValidation = validateProviderBaseUrl(candidateSettings.baseUrl)
         if (!baseUrlValidation.ok) {
           throw new LocalGuardError(baseUrlValidation.error)
         }
-        await testProvider(request.settings)
+        const trimmedApiKey = candidateSettings.apiKey.trim()
+        const trimmedModel = candidateSettings.model.trim()
+        if (hasControlCharacters(trimmedApiKey)) {
+          throw new LocalGuardError("API key contains invalid control characters.")
+        }
+        if (hasControlCharacters(trimmedModel)) {
+          throw new LocalGuardError("Model name contains invalid control characters.")
+        }
+        await testProvider({
+          ...candidateSettings,
+          baseUrl: candidateSettings.baseUrl.trim(),
+          model: trimmedModel,
+          apiKey: trimmedApiKey,
+        })
         if (matchesSavedConnection) {
           providerRuntimeStatus = { state: "ready", message: "Provider test succeeded" }
         }
@@ -717,7 +829,7 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
       } catch (error: unknown) {
         const message = redactSecrets(
           getErrorMessage(error, "Provider test failed."),
-          request.settings.apiKey,
+          typeof candidateSettings?.apiKey === "string" ? candidateSettings.apiKey : undefined,
         )
         if (matchesSavedConnection) {
           updateRuntimeStatusFromError(error, message)
@@ -762,7 +874,15 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   }
 
   if (request.type === "set-translation-visibility") {
-    void broadcastToSlackTabs(request)
+    if (typeof request.visible !== "boolean") {
+      sendResponse({ ok: false, error: "Invalid visibility payload." } satisfies SimpleResponse)
+      return false
+    }
+    const visibilityMessage: ContentRequest = {
+      type: "set-translation-visibility",
+      visible: request.visible,
+    }
+    void broadcastToSlackTabs(visibilityMessage)
       .then(async () => {
         await updateActionBadge(request.visible)
         sendResponse({ ok: true })
@@ -777,10 +897,21 @@ chrome.runtime.onMessage.addListener((request: ExtensionRequest, _sender, sendRe
   }
 
   if (request.type === "set-extension-enabled") {
+    if (typeof request.enabled !== "boolean") {
+      sendResponse({
+        ok: false,
+        error: "Invalid extension state payload.",
+      } satisfies SimpleResponse)
+      return false
+    }
     if (!request.enabled) {
       abortAllActiveTranslations("Slacktor is disabled.")
     }
-    void broadcastToSlackTabs(request)
+    const enabledMessage: ContentRequest = {
+      type: "set-extension-enabled",
+      enabled: request.enabled,
+    }
+    void broadcastToSlackTabs(enabledMessage)
       .then(async () => {
         await updateActionBadge(undefined, request.enabled)
         sendResponse({ ok: true })
@@ -867,7 +998,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     controller.abort(new DOMException("Tab closed.", "AbortError"))
   }
   activeTranslationRequests.delete(tabId)
-  void updateActionBadge()
+  void updateActionBadge().catch(() => undefined)
 })
 
 function updateRuntimeStatusFromError(error: unknown, safeMessage: string): void {

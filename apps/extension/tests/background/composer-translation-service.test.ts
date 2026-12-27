@@ -187,4 +187,38 @@ describe("background/composer-translation-service", () => {
     expect(logs[0]?.message).not.toContain("Secret draft body")
     expect(logs[0]?.message).not.toContain("custom-composer-secret")
   })
+
+  it("avoids same-language conflict when Settings targetLanguage matches default Quick targetLanguage", async () => {
+    getChromeMock().storage.local.__seed({
+      "provider-settings": {
+        ...DEFAULT_PROVIDER_SETTINGS,
+        extensionEnabled: true,
+        privacyConsent: true,
+        targetLanguage: "Japanese",
+      },
+    })
+
+    quickTranslateMock.mockResolvedValueOnce({
+      translation: "Hello team",
+      backTranslation: "こんにちは",
+      targetLanguage: "English",
+      backTranslationLanguage: "Japanese",
+    })
+    appendQuickHistoryMock.mockResolvedValueOnce(undefined)
+
+    const { composerTranslate } = await import("../../src/background/composer-translation-service")
+    const controller = new AbortController()
+
+    const result = await composerTranslate(
+      { type: "composer-translate", requestId: "req-jp-default", text: "こんにちは" },
+      controller.signal,
+    )
+
+    expect(result.targetLanguage).toBe("English")
+    expect(result.backTranslationLanguage).toBe("Japanese")
+    expect(quickTranslateMock).toHaveBeenCalledWith("こんにちは", "English", "Japanese", {
+      context: undefined,
+      signal: controller.signal,
+    })
+  })
 })

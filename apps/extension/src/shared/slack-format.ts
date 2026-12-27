@@ -23,10 +23,140 @@ export const PLAIN_TEXT_BULLET_LINE_REGEX = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+\S
 const LIST_BLANK_LINE_COLLAPSE_REGEX =
   /((?:^|\r?\n)[ \t]*(?:[-*+•]|\d+[.)])[ \t]+[^\r\n]*)\r?\n\r?\n+(?=[ \t]*(?:[-*+•]|\d+[.)])[ \t]+)/g
 
-function maskFencedCodeBlocks(text: string): { masked: string; blocks: string[] } {
+export function createSafeTokenDelimiter(
+  text: string,
+  basePrefix = "\uE000",
+  baseSuffix = "\uE001",
+): { prefix: string; suffix: string } {
+  let prefix = basePrefix
+  if (text.includes(prefix)) {
+    let salt = 0
+    do {
+      prefix = `${basePrefix}T${salt++}${basePrefix}`
+    } while (text.includes(prefix))
+  }
+  let suffix = baseSuffix
+  if (text.includes(suffix)) {
+    let salt = 0
+    do {
+      suffix = `${baseSuffix}T${salt++}${baseSuffix}`
+    } while (text.includes(suffix))
+  }
+  return { prefix, suffix }
+}
+
+export function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/**
+ * Linear-time O(N) inline code span matcher supporting any backtick run length
+ * (single, double, triple, etc.) within a single line without regex backtracking.
+ */
+export function replaceInlineCodeSpans(
+  text: string,
+  onCodeSpan: (rawCode: string, delimiterLength: number) => string,
+  onPlainSegment?: (segment: string) => string,
+): string {
+  if (!text.includes("`")) {
+    return onPlainSegment ? onPlainSegment(text) : text
+  }
+
+  const lines = text.split("\n")
+  const outLines: string[] = []
+
+  for (const line of lines) {
+    if (!line.includes("`")) {
+      outLines.push(onPlainSegment ? onPlainSegment(line) : line)
+      continue
+    }
+
+    const runs: Array<{ start: number; length: number }> = []
+    let scan = 0
+    while (scan < line.length) {
+      if (line.charCodeAt(scan) === 0x60) {
+        const start = scan
+        while (scan < line.length && line.charCodeAt(scan) === 0x60) {
+          scan += 1
+        }
+        runs.push({ start, length: scan - start })
+      } else {
+        scan += 1
+      }
+    }
+
+    if (runs.length < 2) {
+      outLines.push(onPlainSegment ? onPlainSegment(line) : line)
+      continue
+    }
+
+    const runsByLength = new Map<number, number[]>()
+    for (let idx = 0; idx < runs.length; idx += 1) {
+      const len = runs[idx]!.length
+      const list = runsByLength.get(len)
+      if (list) list.push(idx)
+      else runsByLength.set(len, [idx])
+    }
+    const nextCursorByLength = new Map<number, number>()
+
+    let result = ""
+    let pos = 0
+    let runIdx = 0
+    while (runIdx < runs.length) {
+      const openRun = runs[runIdx]!
+      const indices = runsByLength.get(openRun.length)!
+      let cursor = nextCursorByLength.get(openRun.length) ?? 0
+      while (cursor < indices.length && indices[cursor]! <= runIdx) {
+        cursor += 1
+      }
+      nextCursorByLength.set(openRun.length, cursor)
+
+      if (cursor >= indices.length) {
+        runIdx += 1
+        continue
+      }
+
+      const closeRunIdx = indices[cursor]!
+      const closeRun = runs[closeRunIdx]!
+      const rawCode = line.slice(openRun.start + openRun.length, closeRun.start)
+      if (rawCode.length === 0) {
+        runIdx += 1
+        continue
+      }
+
+      if (openRun.start > pos) {
+        const plain = line.slice(pos, openRun.start)
+        result += onPlainSegment ? onPlainSegment(plain) : plain
+      }
+      result += onCodeSpan(rawCode, openRun.length)
+      pos = closeRun.start + closeRun.length
+      nextCursorByLength.set(openRun.length, cursor + 1)
+      runIdx = closeRunIdx + 1
+    }
+
+    if (pos < line.length) {
+      const tail = line.slice(pos)
+      result += onPlainSegment ? onPlainSegment(tail) : tail
+    }
+    outLines.push(result)
+  }
+
+  return outLines.join("\n")
+}
+
+export function maskFencedCodeBlocks(text: string): {
+  masked: string
+  blocks: string[]
+  restore: (value: string) => string
+} {
+  if (!text.includes("```")) {
+    return { masked: text, blocks: [], restore: (value) => value }
+  }
+  const { prefix, suffix } = createSafeTokenDelimiter(text, "\uE004", "\uE005")
   const blocks: string[] = []
   const lines = text.split("\n")
   const out: string[] = []
+  let minUnclosedFenceLen = Infinity
   let i = 0
   while (i < lines.length) {
     const line = lines[i]!
@@ -37,50 +167,71 @@ function maskFencedCodeBlocks(text: string): { masked: string; blocks: string[] 
       continue
     }
     const fenceLen = openMatch[1]!.length
-    const fenceLines = [line]
-    i += 1
-    while (i < lines.length) {
-      const curr = lines[i]!
-      fenceLines.push(curr)
-      const closeMatch = curr.match(/^[ \t\u00A0]*(?:>[ \t\u00A0]*)*(`{3,})[ \t\r]*$/)
+    if (fenceLen >= minUnclosedFenceLen) {
+      out.push(line)
       i += 1
+      continue
+    }
+    let closeIdx = -1
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const closeMatch = lines[j]!.match(/^[ \t\u00A0]*(?:>[ \t\u00A0]*)*(`{3,})[ \t\r]*$/)
       if (closeMatch && closeMatch[1]!.length >= fenceLen) {
+        closeIdx = j
         break
       }
     }
-    const token = `\uE004FENCE_${blocks.length}\uE005`
-    blocks.push(fenceLines.join("\n"))
+    if (closeIdx < 0) {
+      minUnclosedFenceLen = Math.min(minUnclosedFenceLen, fenceLen)
+      out.push(line)
+      i += 1
+      continue
+    }
+    const token = `${prefix}${blocks.length}${suffix}`
+    blocks.push(lines.slice(i, closeIdx + 1).join("\n"))
     out.push(token)
+    i = closeIdx + 1
   }
-  return { masked: out.join("\n"), blocks }
+  if (blocks.length === 0) {
+    return { masked: text, blocks, restore: (value) => value }
+  }
+  const tokenRegex = new RegExp(
+    `${escapeRegExpLiteral(prefix)}(\\d+)${escapeRegExpLiteral(suffix)}`,
+    "g",
+  )
+  return {
+    masked: out.join("\n"),
+    blocks,
+    restore: (value) => value.replace(tokenRegex, (_m, idx: string) => blocks[Number(idx)] ?? ""),
+  }
 }
 
 export function collapseListBlankLines(text: string): string {
-  const { masked, blocks } = text.includes("```")
-    ? maskFencedCodeBlocks(text)
-    : { masked: text, blocks: [] }
+  const { masked, restore } = maskFencedCodeBlocks(text)
   let current = masked
   let prev = ""
   while (prev !== current) {
     prev = current
     current = current.replace(LIST_BLANK_LINE_COLLAPSE_REGEX, "$1\n")
   }
-  if (blocks.length === 0) return current
-  return current.replace(
-    /\uE004FENCE_(\d+)\uE005/g,
-    (_m, idx: string) => blocks[Number.parseInt(idx, 10)] ?? "",
+  return restore(current)
+}
+
+function decodeEscapedNewlinesOutsideCode(text: string): string {
+  if (!text.includes("\\n")) return text
+  const { masked, restore } = maskFencedCodeBlocks(text)
+  const decoded = replaceInlineCodeSpans(
+    masked,
+    (rawCode, len) => `${"`".repeat(len)}${rawCode}${"`".repeat(len)}`,
+    (segment) => segment.replaceAll("\\n", "\n"),
   )
+  return restore(decoded)
 }
 
 export function normalizeTranslatedLineBreaks(
   text: string,
   options: { decodeEscapedNewlines?: boolean } = {},
 ): string {
-  const base = options.decodeEscapedNewlines
-    ? text.replace(/(`{3,})[\s\S]*?\1|``[^\n]*?``|`[^`\n]*`|\\n/g, (token) =>
-        token === "\\n" ? "\n" : token,
-      )
-    : text
+  const base = options.decodeEscapedNewlines ? decodeEscapedNewlinesOutsideCode(text) : text
   const normalized = base
     .replace(/\r\n/g, "\n")
     .replace(/[ \t]+\n/g, "\n")
@@ -114,8 +265,11 @@ export function wrapInlineCode(text: string): string {
   if (!clean.includes(SLACK_FORMAT_MARKERS.inlineCode)) {
     return `${SLACK_FORMAT_MARKERS.inlineCode}${clean}${SLACK_FORMAT_MARKERS.inlineCode}`
   }
+  const backtickRuns = clean.match(/`+/g) ?? []
+  const maxRun = backtickRuns.reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = "`".repeat(maxRun + 1)
   const padded = clean.startsWith("`") || clean.endsWith("`") ? ` ${clean} ` : clean
-  return `\`\`${padded}\`\``
+  return `${fence}${padded}${fence}`
 }
 
 export function wrapCodeFence(code: string): string {

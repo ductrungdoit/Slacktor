@@ -55,7 +55,7 @@ export function HistoryTab({ history, onRestore, onDelete, onClear }: HistoryTab
         <p className="text-muted-foreground text-xs">No translations yet.</p>
       ) : (
         <ScrollArea className="h-70">
-          <div className="grid gap-1.5 pr-2">
+          <div className="grid gap-1.5 p-1 pr-3">
             {history.map((entry) => (
               <div
                 key={entry.id}
@@ -67,7 +67,7 @@ export function HistoryTab({ history, onRestore, onDelete, onClear }: HistoryTab
                     onRestore(entry)
                     toast.success("Restored to Quick Translate.")
                   }}
-                  className="text-foreground min-w-0 flex-1 px-3 py-2 text-left text-xs leading-relaxed"
+                  className="text-foreground focus-visible:ring-ring/50 min-w-0 flex-1 rounded-l-md px-3 py-2 text-left text-xs leading-relaxed outline-none focus-visible:ring-[3px]"
                 >
                   <span className="line-clamp-2">{entry.backTranslation}</span>
                 </button>
@@ -86,7 +86,7 @@ export function HistoryTab({ history, onRestore, onDelete, onClear }: HistoryTab
                           size="icon-sm"
                           aria-label="Delete history entry"
                           onClick={(event) => event.stopPropagation()}
-                          className="text-muted-foreground hover:text-destructive mr-1 shrink-0 self-center opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                          className="text-muted-foreground hover:text-destructive mr-1 shrink-0 self-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
                         >
                           <Trash2 />
                         </Button>

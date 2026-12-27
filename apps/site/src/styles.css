@@ -29,10 +29,20 @@
   }
 }
 
+/* Chrome injects an unlayered `body { font-family: system-ui; font-size: 75% }`
+   stylesheet into chrome-extension:// pages, which is where the embedded docs
+   copy (dist/extension/site) is opened. Layered rules always lose to it, so pin
+   the base font here, unlayered and with higher specificity. */
+html body {
+  font-family: var(--font-sans);
+  font-size: 1rem;
+}
+
 @layer components {
   /* Long-form text for the privacy policy and about pages. */
   .prose-slacktor {
     max-width: 68ch;
+    font-size: 1rem;
     line-height: 1.7;
     color: var(--foreground);
   }
@@ -86,6 +96,12 @@
 
   .prose-slacktor a:hover {
     text-decoration-thickness: 2px;
+  }
+
+  .prose-slacktor a:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 0.25rem;
   }
 
   .prose-slacktor code {

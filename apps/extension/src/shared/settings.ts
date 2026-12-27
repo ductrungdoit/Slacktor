@@ -26,6 +26,12 @@ export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
   privacyConsent: false,
 }
 
+export function hasConfiguredProvider(
+  settings: Pick<ProviderSettings, "baseUrl" | "apiKey" | "model">,
+): boolean {
+  return Boolean(settings.baseUrl.trim() && settings.apiKey.trim() && settings.model.trim())
+}
+
 export async function getProviderSettings(): Promise<ProviderSettings> {
   const stored = await chrome.storage.local.get(SETTINGS_KEY)
   return { ...DEFAULT_PROVIDER_SETTINGS, ...stored[SETTINGS_KEY] }
@@ -47,10 +53,21 @@ export type BaseUrlValidationResult =
       error: string
     }
 
+export function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 export function validateProviderBaseUrl(rawUrl: string): BaseUrlValidationResult {
   const trimmed = rawUrl.trim()
   if (!trimmed) {
     return { ok: false, error: "Use an HTTPS endpoint, or HTTP on localhost only." }
+  }
+  if (hasControlCharacters(trimmed)) {
+    return { ok: false, error: "AI endpoint URL contains invalid control characters." }
   }
   if (trimmed.includes("?") || trimmed.includes("#")) {
     return { ok: false, error: "AI endpoint URL must not include query parameters or fragments." }

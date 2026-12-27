@@ -38,7 +38,10 @@ describe("popup/components/HistoryTab", () => {
       </TooltipProvider>,
     )
 
-    await user.click(screen.getByRole("button", { name: "Xin chào" }))
+    const restoreButton = screen.getByRole("button", { name: "Xin chào" })
+    expect(restoreButton.className).toContain("focus-visible:ring")
+    expect(restoreButton.closest(".grid")?.className).toContain("p-1")
+    await user.click(restoreButton)
     expect(onRestore).toHaveBeenCalledWith(entry)
 
     await user.click(screen.getByRole("button", { name: "Delete history entry" }))
