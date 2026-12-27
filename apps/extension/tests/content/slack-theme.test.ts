@@ -14,13 +14,15 @@ describe("content/slack-theme", () => {
     probe.style.color = "rgb(230, 230, 230)" // light text -> dark Slack theme
     document.body.appendChild(probe)
 
-    const { startSlackThemeSync } = await import("../../src/content/slack-theme")
+    const { startSlackThemeSync, stopSlackThemeSync } =
+      await import("../../src/content/slack-theme")
     startSlackThemeSync()
     // Calling twice should be idempotent
     startSlackThemeSync()
 
     expect(document.querySelectorAll("#slacktor-theme")).toHaveLength(1)
     expect(document.documentElement.getAttribute(SLACKTOR_THEME_ATTRIBUTE)).toBe("dark")
+    stopSlackThemeSync()
   })
 
   it("falls back to matchMedia when computed color is transparent and updates on theme mutations", async () => {
@@ -44,6 +46,16 @@ describe("content/slack-theme", () => {
     // Probe updates to dark text -> switches to light Slack theme
     probe.style.color = "rgb(29, 28, 29)"
     document.body.classList.add("light-theme")
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(document.documentElement.getAttribute(SLACKTOR_THEME_ATTRIBUTE)).toBe("light")
+
+    // Stopping sync disconnects MutationObserver and matchMedia listener
+    const { stopSlackThemeSync } = await import("../../src/content/slack-theme")
+    stopSlackThemeSync()
+    probe.style.color = "rgb(230, 230, 230)"
+    document.body.classList.add("dark-theme")
+    media.dispatchChange(true)
     await Promise.resolve()
     await vi.advanceTimersByTimeAsync(20)
     expect(document.documentElement.getAttribute(SLACKTOR_THEME_ATTRIBUTE)).toBe("light")

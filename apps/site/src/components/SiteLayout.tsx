@@ -16,7 +16,7 @@ export function SiteLayout({ activePage, children }: SiteLayoutProps) {
     <div className="flex min-h-screen flex-col">
       <a
         href="#main"
-        className="bg-primary text-primary-foreground sr-only z-50 rounded-md px-3 py-2 text-sm font-medium focus:not-sr-only focus:fixed focus:top-3 focus:left-3"
+        className="bg-primary text-primary-foreground focus-visible:ring-ring/50 sr-only z-50 rounded-md px-3 py-2 text-sm font-medium outline-none focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus-visible:ring-[3px]"
       >
         Skip to content
       </a>
@@ -78,7 +78,7 @@ export function SiteLayout({ activePage, children }: SiteLayoutProps) {
           <ul className="flex flex-wrap gap-x-5 gap-y-2">
             <li>
               <a
-                className="hover:text-foreground underline-offset-4 hover:underline"
+                className="hover:text-foreground focus-visible:ring-ring/50 rounded-sm underline-offset-4 outline-none hover:underline focus-visible:ring-[3px]"
                 href={ISSUES_URL}
               >
                 Report an issue
@@ -86,7 +86,7 @@ export function SiteLayout({ activePage, children }: SiteLayoutProps) {
             </li>
             <li>
               <a
-                className="hover:text-foreground underline-offset-4 hover:underline"
+                className="hover:text-foreground focus-visible:ring-ring/50 rounded-sm underline-offset-4 outline-none hover:underline focus-visible:ring-[3px]"
                 href={`mailto:${CONTACT_EMAIL}`}
               >
                 Contact

@@ -111,6 +111,21 @@ describe("popup/components/AppSettingsPanel", () => {
     await user.click(screen.getByRole("radio", { name: "Dark theme" }))
     expect(onThemeChange).toHaveBeenCalledWith("dark")
 
+    // WAI-ARIA radiogroup roving tabindex and arrow-key navigation
+    const lightRadio = screen.getByRole("radio", { name: "Light theme" })
+    const darkRadio = screen.getByRole("radio", { name: "Dark theme" })
+    const systemRadio = screen.getByRole("radio", { name: "System theme" })
+    expect(systemRadio).toHaveAttribute("tabindex", "0")
+    expect(lightRadio).toHaveAttribute("tabindex", "-1")
+    expect(darkRadio).toHaveAttribute("tabindex", "-1")
+    systemRadio.focus()
+    await user.keyboard("{ArrowRight}")
+    expect(onThemeChange).toHaveBeenCalledWith("light")
+    expect(lightRadio).toHaveFocus()
+    await user.keyboard("{ArrowLeft}")
+    expect(onThemeChange).toHaveBeenCalledWith("system")
+    expect(systemRadio).toHaveFocus()
+
     // Export to file
     await user.click(screen.getAllByRole("button", { name: "File" })[0]!)
     await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1))
@@ -167,5 +182,18 @@ describe("popup/components/AppSettingsPanel", () => {
     await user.click(screen.getByRole("button", { name: "Clear translation cache" }))
     await user.click(screen.getByRole("button", { name: "Clear cache" }))
     await waitFor(() => expect(errorSpy).toHaveBeenCalledWith("Clear failed"))
+
+    // Accessible grouping for Export/Import configuration rows + pre-read size guard
+    expect(screen.getByRole("group", { name: "Export configuration" })).toBeInTheDocument()
+    expect(screen.getByRole("group", { name: "Import configuration" })).toBeInTheDocument()
+
+    const oversizedTextSpy = vi.fn(async () => "{}")
+    const oversizedFile = new File(["{}"], "huge.json", { type: "application/json" })
+    Object.defineProperty(oversizedFile, "size", { value: 512 * 1024 })
+    Object.defineProperty(oversizedFile, "text", { value: oversizedTextSpy })
+    errorSpy.mockClear()
+    await user.upload(fileInput, oversizedFile)
+    expect(oversizedTextSpy).not.toHaveBeenCalled()
+    expect(errorSpy).toHaveBeenCalledWith("Configuration file is too large.")
   })
 })

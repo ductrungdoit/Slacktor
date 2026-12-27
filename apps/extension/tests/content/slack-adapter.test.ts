@@ -728,4 +728,26 @@ describe("content/slack-adapter", () => {
     expect(extracted?.sourceText).toContain("Please raise priority on this")
     expect(extracted?.sourceText).toContain("> ↳ IssueBot:\n> Created ticket ABC-123")
   })
+
+  it("extracts messages with long unclosed backticks in linear time and preserves literal PUA divider sentinel", () => {
+    const longBackticks = `${"`".repeat(4000)}${"a".repeat(30000)}\n---`
+    const node = htmlToElement(`
+      <div data-qa="message_container" data-msg-ts="1700000995.000100" data-msg-channel-id="C555">
+        <span data-qa="message_sender" data-stringify-text="Alice">Alice</span>
+        <div data-qa="message-text">
+          <div class="p-rich_text_block">
+            <div class="p-rich_text_section"></div>
+          </div>
+        </div>
+      </div>
+    `)
+    node.querySelector(".p-rich_text_section")!.textContent =
+      `Literal \uE002DIVIDER\uE003 and ${longBackticks}`
+
+    const start = performance.now()
+    const extracted = extractMessage(node)
+    expect(performance.now() - start).toBeLessThan(150)
+    expect(extracted?.sourceText).toContain("Literal \uE002DIVIDER\uE003")
+    expect(extracted?.sourceText).toContain("\\---")
+  })
 })

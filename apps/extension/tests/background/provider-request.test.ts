@@ -186,4 +186,40 @@ describe("background/provider-request", () => {
     await vi.advanceTimersByTimeAsync(500)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it("trims surrounding whitespace on apiKey and rejects control characters cleanly", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { LocalGuardError } = await import("../../src/background/errors")
+    const { providerRequest } = await import("../../src/background/provider-request")
+
+    await providerRequest(
+      "https://api.example.com/v1/chat/completions",
+      "  sk-trimmed-key  ",
+      { model: "gpt-4o-mini" },
+      { bypassRateLimit: true },
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.example.com/v1/chat/completions",
+      expect.objectContaining({
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer sk-trimmed-key",
+        },
+      }),
+    )
+
+    await expect(
+      providerRequest(
+        "https://api.example.com/v1/chat/completions",
+        "sk-bad\r\nX-Injected: 1",
+        { model: "gpt-4o-mini" },
+        { bypassRateLimit: true },
+      ),
+    ).rejects.toBeInstanceOf(LocalGuardError)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

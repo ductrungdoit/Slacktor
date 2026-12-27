@@ -1,4 +1,5 @@
-import { isAbortError } from "./errors"
+import { hasControlCharacters } from "../shared/settings"
+import { isAbortError, LocalGuardError } from "./errors"
 import {
   cancelProviderResponse,
   delay,
@@ -34,6 +35,13 @@ export async function providerRequest(
   options: ProviderRequestOptions = {},
 ): Promise<Response> {
   const { signal, onRetryStateChange, bypassRateLimit = false } = options
+  const trimmedApiKey = apiKey.trim()
+  if (!trimmedApiKey) {
+    throw new LocalGuardError("Configure endpoint, model, and API key first.", "unconfigured")
+  }
+  if (hasControlCharacters(trimmedApiKey)) {
+    throw new LocalGuardError("API key contains invalid control characters.")
+  }
   let lastError: unknown
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     try {
@@ -45,7 +53,7 @@ export async function providerRequest(
           redirect: "error",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: `Bearer ${trimmedApiKey}`,
           },
           body: JSON.stringify(payload),
           signal,

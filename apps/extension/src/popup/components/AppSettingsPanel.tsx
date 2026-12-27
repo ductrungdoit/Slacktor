@@ -20,6 +20,7 @@ import type { ThemeMode } from "@/lib/theme-mode"
 import { getProviderSettings, type ProviderSettings } from "../../shared/settings"
 
 const CARD_TITLE_CLASS = "text-muted-foreground text-[13px] font-semibold tracking-wide uppercase"
+const MAX_IMPORT_FILE_BYTES = 256 * 1024
 
 const THEME_OPTIONS: { value: ThemeMode; label: string; icon: LucideIcon }[] = [
   { value: "light", label: "Light", icon: Sun },
@@ -51,6 +52,7 @@ export function AppSettingsPanel({
   const [updatingGeneral, setUpdatingGeneral] = useState(false)
   const [clearingCache, setClearingCache] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const themeRadioRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const {
     draft,
@@ -222,16 +224,34 @@ export function AppSettingsPanel({
             aria-labelledby="theme-mode-label"
             className="bg-muted grid grid-cols-3 gap-1 rounded-lg p-0.75"
           >
-            {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+            {THEME_OPTIONS.map(({ value, label, icon: Icon }, index) => {
               const selected = themeMode === value
               return (
                 <button
                   key={value}
+                  ref={(el) => {
+                    themeRadioRefs.current[index] = el
+                  }}
                   type="button"
                   role="radio"
                   aria-checked={selected}
                   aria-label={`${label} theme`}
+                  tabIndex={selected ? 0 : -1}
                   onClick={() => handleThemeChange(value)}
+                  onKeyDown={(event) => {
+                    let nextIndex: number | undefined
+                    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+                      nextIndex = (index + 1) % THEME_OPTIONS.length
+                    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+                      nextIndex = (index - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length
+                    }
+                    if (nextIndex !== undefined) {
+                      event.preventDefault()
+                      const nextOption = THEME_OPTIONS[nextIndex]!
+                      handleThemeChange(nextOption.value)
+                      themeRadioRefs.current[nextIndex]?.focus()
+                    }
+                  }}
                   className={cn(
                     "focus-visible:ring-ring/50 inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-sm font-medium transition-all outline-none focus-visible:ring-[3px] [&_svg]:size-4",
                     selected
@@ -256,8 +276,14 @@ export function AppSettingsPanel({
           <CardTitle className={CARD_TITLE_CLASS}>Data</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-2 px-4">
-          <div className="grid grid-cols-[1fr_auto_auto] items-center gap-2">
-            <span className="text-sm font-medium">Export configuration</span>
+          <div
+            role="group"
+            aria-labelledby="export-config-label"
+            className="grid grid-cols-[1fr_auto_auto] items-center gap-2"
+          >
+            <span id="export-config-label" className="text-sm font-medium">
+              Export configuration
+            </span>
             <Button
               type="button"
               variant="outline"
@@ -275,8 +301,14 @@ export function AppSettingsPanel({
               Clipboard
             </Button>
           </div>
-          <div className="grid grid-cols-[1fr_auto_auto] items-center gap-2">
-            <span className="text-sm font-medium">Import configuration</span>
+          <div
+            role="group"
+            aria-labelledby="import-config-label"
+            className="grid grid-cols-[1fr_auto_auto] items-center gap-2"
+          >
+            <span id="import-config-label" className="text-sm font-medium">
+              Import configuration
+            </span>
             <Button
               type="button"
               variant="outline"
@@ -303,6 +335,10 @@ export function AppSettingsPanel({
               const file = event.target.files?.[0]
               event.target.value = ""
               if (file) {
+                if (file.size > MAX_IMPORT_FILE_BYTES) {
+                  toast.error("Configuration file is too large.")
+                  return
+                }
                 void file
                   .text()
                   .then(handleImportText)

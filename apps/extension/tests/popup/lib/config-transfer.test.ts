@@ -170,5 +170,52 @@ describe("popup/lib/config-transfer", () => {
         }),
       ),
     ).toThrow("Model name in configuration is too long.")
+
+    expect(() =>
+      parseImportedConfig(
+        buildConfigExport(validProviderSettings(), {
+          targetLanguage: "Japanese",
+          backTranslationLanguage: "Japanese",
+        }),
+      ),
+    ).toThrow("Choose different languages for Translate to and Then translate back to.")
+
+    // Legacy v1 omitting backTranslationLanguage when provider targetLanguage matches quick targetLanguage
+    const legacySameLang = JSON.stringify({
+      schemaVersion: 1,
+      providerSettings: validProviderSettings({ targetLanguage: "Japanese" }),
+      quickTranslator: { targetLanguage: "Japanese" },
+    })
+    const parsedLegacySameLang = parseImportedConfig(legacySameLang)
+    expect(parsedLegacySameLang.quickTranslator.targetLanguage).toBe("Japanese")
+    expect(parsedLegacySameLang.quickTranslator.backTranslationLanguage).not.toBe("Japanese")
+
+    // Rejects control characters in apiKey and model
+    expect(() =>
+      parseImportedConfig(
+        buildConfigExport(validProviderSettings({ apiKey: "sk-bad\r\nX-Injected: 1" }), {
+          targetLanguage: "Japanese",
+          backTranslationLanguage: "Vietnamese",
+        }),
+      ),
+    ).toThrow("API key contains invalid control characters.")
+
+    expect(() =>
+      parseImportedConfig(
+        buildConfigExport(validProviderSettings({ apiKey: "sk-bad\u007f" }), {
+          targetLanguage: "Japanese",
+          backTranslationLanguage: "Vietnamese",
+        }),
+      ),
+    ).toThrow("API key contains invalid control characters.")
+
+    expect(() =>
+      parseImportedConfig(
+        buildConfigExport(validProviderSettings({ model: "gpt-4o\u0000mini" }), {
+          targetLanguage: "Japanese",
+          backTranslationLanguage: "Vietnamese",
+        }),
+      ),
+    ).toThrow("Model name contains invalid control characters.")
   })
 })

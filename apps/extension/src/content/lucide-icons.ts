@@ -1,3 +1,5 @@
+import { escapeHtml } from "../shared/slack-format"
+
 // Icon shapes are taken verbatim from lucide-react v1.48.0 node data so that the
 // content-script overlays and the popup share an identical visual language.
 // Content scripts render into Slack's DOM and cannot use the React components, so
@@ -35,9 +37,9 @@ type LucideIconOptions = {
 export function lucideIcon(name: LucideIconName, options: LucideIconOptions = {}): string {
   const paint = options.filled ? 'fill="currentColor"' : STROKE_ATTRIBUTES
   const accessibility = options.accessibleLabel
-    ? `aria-label="${options.accessibleLabel}" role="status"`
+    ? `aria-label="${escapeHtml(options.accessibleLabel)}" role="status"`
     : 'aria-hidden="true"'
-  const className = options.className ? ` class="${options.className}"` : ""
-  const style = options.style ? ` style="${options.style}"` : ""
+  const className = options.className ? ` class="${escapeHtml(options.className)}"` : ""
+  const style = options.style ? ` style="${escapeHtml(options.style)}"` : ""
   return `<svg viewBox="0 0 24 24" ${paint} ${accessibility}${className}${style}>${LUCIDE_NODES[name]}</svg>`
 }

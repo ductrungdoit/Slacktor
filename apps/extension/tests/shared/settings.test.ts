@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import {
   DEFAULT_PROVIDER_SETTINGS,
   getProviderSettings,
+  hasControlCharacters,
   saveProviderSettings,
   validateProviderBaseUrl,
 } from "../../src/shared/settings"
@@ -85,5 +86,20 @@ describe("shared/settings", () => {
     expect(validateProviderBaseUrl("http://localhost.:11434/v1")).toMatchObject({
       ok: false,
     })
+    expect(validateProviderBaseUrl("https://api.example.com/\nv1")).toMatchObject({
+      ok: false,
+      error: "AI endpoint URL contains invalid control characters.",
+    })
+  })
+
+  it("detects ASCII control characters accurately", () => {
+    expect(hasControlCharacters("sk-valid_key-123")).toBe(false)
+    expect(hasControlCharacters("gpt-4o-mini")).toBe(false)
+    expect(hasControlCharacters("sk-key\nnext")).toBe(true)
+    expect(hasControlCharacters("sk-key\rnext")).toBe(true)
+    expect(hasControlCharacters("sk-key\tnext")).toBe(true)
+    expect(hasControlCharacters("sk-key\u0000next")).toBe(true)
+    expect(hasControlCharacters("sk-key\u001fnext")).toBe(true)
+    expect(hasControlCharacters("sk-key\u007fnext")).toBe(true)
   })
 })

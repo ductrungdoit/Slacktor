@@ -270,4 +270,39 @@ describe("background/quick-translation-service", () => {
     })
     expect(JSON.stringify(logs[0])).not.toContain("Sensitive source draft")
   })
+
+  it("uses trimmed model and apiKey consistently in quick translation logs and errors", async () => {
+    getChromeMock().storage.local.__seed({
+      "provider-settings": {
+        ...DEFAULT_PROVIDER_SETTINGS,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "  sk-padded-quick-secret  ",
+        model: "  gpt-4o-mini  ",
+        targetLanguage: "Vietnamese",
+      },
+    })
+
+    const { quickTranslate } = await import("../../src/background/quick-translation-service")
+
+    providerRequestMock.mockResolvedValueOnce(new Response("{bad-json", { status: 200 }))
+    await expect(quickTranslate("Hello", "Japanese", "Vietnamese")).rejects.toThrow(
+      "gpt-4o-mini returned an invalid or truncated API response.",
+    )
+    const logs = await getLogs()
+    expect(logs[0]?.details?.model).toBe("gpt-4o-mini")
+
+    // Runtime guard rejects control characters in model even if loaded directly from storage
+    getChromeMock().storage.local.__seed({
+      "provider-settings": {
+        ...DEFAULT_PROVIDER_SETTINGS,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-valid-key",
+        model: "gpt-4o\u0000mini",
+        targetLanguage: "Vietnamese",
+      },
+    })
+    await expect(quickTranslate("Hello", "Japanese", "Vietnamese")).rejects.toThrow(
+      "Model name contains invalid control characters.",
+    )
+  })
 })

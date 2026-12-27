@@ -10,6 +10,8 @@ const DARK_TEXT_LUMINANCE_THRESHOLD = 0.5
 
 let started = false
 let scheduledFrame: number | undefined
+let themeObserver: MutationObserver | undefined
+let colorSchemeQuery: MediaQueryList | undefined
 
 // Keeps the overlay palette in sync with Slack's own light/dark theme. Slack
 // exposes no theme API, so the theme is inferred from the luminance of the
@@ -30,8 +32,23 @@ export function startSlackThemeSync(): void {
     observer.observe(document.body, { attributes: true, attributeFilter: ["class", "style"] })
   }
   if (document.head) observer.observe(document.head, { childList: true })
+  themeObserver = observer
 
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scheduleThemeCheck)
+  colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)")
+  colorSchemeQuery.addEventListener("change", scheduleThemeCheck)
+}
+
+export function stopSlackThemeSync(): void {
+  if (!started) return
+  started = false
+  themeObserver?.disconnect()
+  themeObserver = undefined
+  colorSchemeQuery?.removeEventListener("change", scheduleThemeCheck)
+  colorSchemeQuery = undefined
+  if (scheduledFrame !== undefined) {
+    cancelAnimationFrame(scheduledFrame)
+    scheduledFrame = undefined
+  }
 }
 
 function injectThemeStyle(): void {

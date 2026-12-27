@@ -385,14 +385,22 @@ describe("content/translation-renderer", () => {
       expect((btn.getAttribute("aria-label") ?? "").length).toBeGreaterThan(0)
     }
 
-    // Muted italic status states keep 0.75 opacity
+    // Muted italic status states inherit mutedForeground (no opacity) so they never outrank the translation text; >= 4.5:1
+    const translationEl = host.querySelector<HTMLElement>(".slacktor-translation__text")!
+    expect(translationEl.style.color).toContain("--slacktor-muted-foreground")
     ctrl.markSameLanguage()
     const contentEl = host.querySelector<HTMLElement>(".slacktor-translation__content")!
-    expect(contentEl.style.opacity).toBe("0.75")
+    expect(contentEl.style.opacity).toBe("")
+    expect(contentEl.style.color).toBe("")
+    expect(contentEl.style.fontStyle).toBe("italic")
     ctrl.markSkipped("Skipped")
-    expect(contentEl.style.opacity).toBe("0.75")
+    expect(contentEl.style.opacity).toBe("")
+    expect(contentEl.style.color).toBe("")
+    expect(contentEl.style.fontStyle).toBe("italic")
     ctrl.markOutdated?.()
-    expect(contentEl.style.opacity).toBe("0.75")
+    expect(contentEl.style.opacity).toBe("")
+    expect(contentEl.style.color).toBe("")
+    expect(contentEl.style.fontStyle).toBe("italic")
 
     // A11Y-10: tooltip swaps title on mouseenter/mouseleave and focusin/focusout and dismisses on Escape
     actionBtn.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }))
@@ -1092,5 +1100,121 @@ describe("content/translation-renderer", () => {
     const card = rendered.querySelector(".slacktor-forwarded-card")
     expect(card?.querySelector(".slacktor-forwarded-header")?.textContent).toBe("↳ Carol:")
     expect(card?.textContent).toContain("Approved for release")
+  })
+
+  it("formats adversarial unclosed links, brackets, and code fences in linear time and injects focus-visible CSS", async () => {
+    const { formatTranslationHtml, renderPlaceholder } =
+      await import("../../src/content/translation-renderer")
+
+    const unclosedLink = `[doc](https://${"a".repeat(200)} `
+    const repeatedBrackets = "[a".repeat(500)
+    const repeatedFences = `${"```".repeat(50)}${"a".repeat(2000)}`
+    const unclosedOpeningFences = "```js\n".repeat(1000)
+
+    const start = performance.now()
+    formatTranslationHtml(unclosedLink)
+    formatTranslationHtml(repeatedBrackets)
+    formatTranslationHtml(repeatedFences)
+    formatTranslationHtml(unclosedOpeningFences)
+    const elapsedMs = performance.now() - start
+    expect(elapsedMs).toBeLessThan(100)
+
+    // Single-line fenced block still renders as <pre>
+    const inlineFenceContainer = document.createElement("div")
+    inlineFenceContainer.innerHTML = formatTranslationHtml("```const ok = true```")
+    expect(inlineFenceContainer.querySelector("pre")?.textContent).toBe("const ok = true")
+
+    // Double-wrapped fences still collapse cleanly
+    const doubleWrapped = formatTranslationHtml(
+      ["```", "```js", "const x = 1", "```", "```"].join("\n"),
+    )
+    const container = document.createElement("div")
+    container.innerHTML = doubleWrapped
+    expect(container.querySelectorAll("pre")).toHaveLength(1)
+    expect(container.querySelector("pre")?.textContent).toBe("const x = 1")
+
+    // Injected stylesheet includes explicit keyboard :focus-visible outline for overlay buttons
+    const msgNode = document.createElement("div")
+    const anchor = document.createElement("div")
+    msgNode.appendChild(anchor)
+    document.body.appendChild(msgNode)
+    renderPlaceholder(
+      msgNode,
+      anchor,
+      {
+        messageId: "1700099999.000001",
+        messageKind: "channel",
+        author: { status: "unknown", reason: "not-present-in-dom" },
+        sourceText: "Hello",
+        isBot: false,
+        isSystemMessage: false,
+        isDirectMessage: false,
+      },
+      async () => undefined,
+    )
+    const styleEl = document.getElementById("slacktor-shared-styles")
+    expect(styleEl?.textContent).toContain("[data-slacktor-translation] button:focus-visible")
+  })
+
+  it("renders 3+ backtick inline code, multiple triple-backtick spans on one line, literal PUA markers, and adversarial mailto in linear time", async () => {
+    const { formatTranslationHtml } = await import("../../src/content/translation-renderer")
+
+    // 3-backtick inline code (emitted by wrapInlineCode for code containing ``)
+    const tripleInline = document.createElement("div")
+    tripleInline.innerHTML = formatTranslationHtml("Use ```a``b``` and ````x```y```` here")
+    const codes = Array.from(tripleInline.querySelectorAll("code")).map((el) => el.textContent)
+    expect(codes).toEqual(["a``b", "x```y"])
+
+    // Multiple triple-backtick spans on a single line must not merge into one <pre>
+    const multiInline = document.createElement("div")
+    multiInline.innerHTML = formatTranslationHtml("```hello``` and ```world```")
+    expect(multiInline.querySelectorAll("pre")).toHaveLength(0)
+    expect(Array.from(multiInline.querySelectorAll("code")).map((el) => el.textContent)).toEqual([
+      "hello",
+      "world",
+    ])
+
+    // Literal Private Use Area token markers must not inject or delete HTML tokens
+    const puaRendered = document.createElement("div")
+    puaRendered.innerHTML = formatTranslationHtml("Keep \uE0000\uE001 and \uE00099\uE001 with `ok`")
+    expect(puaRendered.querySelectorAll("code")).toHaveLength(1)
+    expect(puaRendered.textContent).toBe("Keep \uE0000\uE001 and \uE00099\uE001 with ok")
+
+    // Adversarial mailto string must finish in linear time
+    const start = performance.now()
+    formatTranslationHtml(`mailto:${"a".repeat(10000)}@${"a.".repeat(3000)}!`)
+    expect(performance.now() - start).toBeLessThan(100)
+  })
+
+  it("parses Slack mrkdwn links with HTML-escaped entities in labels/query strings without ReDoS", async () => {
+    const { formatTranslationHtml } = await import("../../src/content/translation-renderer")
+
+    const html = formatTranslationHtml(
+      `Check <https://example.com/docs?a=1&b=2|R&D & "QA" 'Team'>, <https://en.wikipedia.org/wiki/O'Reilly|O'Reilly>, <https://example.com/bare?x=1&y=2>, https://example.com/raw"quoted" and https://example.com/tag<b>hi</b> and <#C123|r&d-team>`,
+    )
+    const container = document.createElement("div")
+    container.innerHTML = html
+
+    const linkPills = Array.from(container.querySelectorAll(".c-link_pill")).map(
+      (el) => el.textContent,
+    )
+    expect(linkPills).toEqual([
+      `R&D & "QA" 'Team'`,
+      "O'Reilly",
+      "https://example.com/bare?x=1&y=2",
+      "https://example.com/raw",
+      "https://example.com/tag",
+    ])
+    expect(container.querySelector(".c-channel_name")?.textContent).toBe("#r&d-team")
+    expect(container.textContent).toContain('"quoted"')
+    expect(container.textContent).toContain("<b>hi</b>")
+    expect(container.textContent).not.toContain("<https://")
+    expect(container.textContent).not.toContain("|R&D")
+
+    // Adversarial unclosed Slack mrkdwn link and raw URL with many entities must finish in linear time
+    const start = performance.now()
+    formatTranslationHtml(`<https://example.com/${"a&".repeat(5000)}|${"label&".repeat(5000)}`)
+    formatTranslationHtml(`https://example.com/${"(a&".repeat(5000)}`)
+    expect(performance.now() - start).toBeLessThan(100)
   })
 })

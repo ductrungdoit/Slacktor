@@ -8,11 +8,15 @@ import { SLACKTOR_COLORS } from "../shared/theme"
 import { normalizeSlackMessageId } from "../shared/types"
 import {
   type ComposerDraft,
+  type ComposerPanelShortcut,
+  type ComposerPanelShortcutHint,
   type ComposerPreservedToken,
   extractComposerDomText,
   extractComposerDraft,
   extractPlainTextFromHtml,
   extractUrlsFromMarkdown,
+  getComposerPanelShortcut,
+  getComposerPanelShortcutHints,
   getTranslateShortcutLabel,
   hasMarkdownFormatting,
   isTranslateDraftShortcut,
@@ -47,9 +51,25 @@ const COMPOSER_FOOTER_SELECTOR = [
   ".c-texty_buttons",
   "[data-qa='texty_composer_buttons']",
 ].join(", ")
+const COMPOSER_SUFFIX_SELECTOR = [
+  "[data-qa='wysiwyg-container_suffix']",
+  ".c-wysiwyg_container__suffix",
+  ".c-wysiwyg_container__send_button_group",
+].join(", ")
+const COMPOSER_TOOLBAR_BUTTONS_SELECTOR = [
+  "[data-qa='wysiwyg-container_toolbar-buttons']",
+  ".c-wysiwyg_container__toolbar_buttons",
+].join(", ")
+const COMPOSER_OUTER_CONTAINER_SELECTOR = [
+  "[data-qa='message_input_container']",
+  ".p-message_pane_input",
+  ".p-message_pane_input_inner",
+].join(", ")
+const COMPOSER_TOP_BANNER_SELECTOR = ".p-message_pane_input_inner_top"
 const COMPOSER_SEND_BUTTON_SELECTOR = [
   "[data-qa='texty_send_button']",
   "[data-qa='send_button']",
+  "[data-qa='texty_send_options_button']",
   "[data-qa='texty_send_later_button']",
   "[data-qa='send_later_button']",
   "button[aria-label='Send now']",
@@ -63,6 +83,14 @@ const PANEL_GAP = 6
 const FOOTER_BUTTON_GAP = 6
 const FOOTER_ROW_TOLERANCE = 14
 const RIGHT_CLUSTER_MAX_GAP = 24
+
+const PANEL_SHORTCUT_ACTIONS: Record<ComposerPanelShortcut, string> = {
+  apply: "apply-translation",
+  copy: "copy-translation",
+  "copy-mod": "copy-translation",
+  "copy-back": "copy-back",
+  retranslate: "retranslate",
+}
 
 const ICONS = {
   RotateCw: lucideIcon("RotateCw"),
@@ -115,7 +143,7 @@ const STYLES = `
   .brand { font-size: 11px; font-weight: 700; color: ${SLACKTOR_COLORS.primary}; letter-spacing: 0.02em; }
   .actions { display: inline-flex; gap: 2px; }
   .body { overflow: auto; padding: 10px 12px 10px; display: grid; gap: 10px; }
-  .body.stale .text { opacity: 0.55; }
+  .body.stale .text { color: ${SLACKTOR_COLORS.mutedForeground}; }
   .section-head { display: flex; align-items: center; justify-content: space-between; min-height: 24px; }
   .label { font-size: 11px; font-weight: 600; color: ${SLACKTOR_COLORS.mutedForeground}; }
   .text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -179,6 +207,7 @@ let tipEl: HTMLElement | undefined
 let activeTipTarget: HTMLElement | undefined
 let composerMutationObserver: MutationObserver | undefined
 let containerRemovalObserver: MutationObserver | undefined
+let footerMutationObserver: MutationObserver | undefined
 let composerResizeObserver: ResizeObserver | undefined
 let isTerminated = false
 let renderQueued = false
@@ -196,6 +225,8 @@ function detachComposerObservers(): void {
   composerMutationObserver = undefined
   containerRemovalObserver?.disconnect()
   containerRemovalObserver = undefined
+  footerMutationObserver?.disconnect()
+  footerMutationObserver = undefined
   composerResizeObserver?.disconnect()
   composerResizeObserver = undefined
 }
@@ -213,6 +244,7 @@ function attachComposerObservers(composer: HTMLElement): void {
 
   const anchorContainer = composer.closest<HTMLElement>(COMPOSER_CONTAINER_SELECTOR) ?? composer
   const composerBox = findComposerBox(composer)
+  const footerEl = composerBox.querySelector<HTMLElement>(COMPOSER_FOOTER_SELECTOR)
   if (anchorContainer.parentElement) {
     containerRemovalObserver = new MutationObserver(() => {
       syncComposerState()
@@ -220,13 +252,34 @@ function attachComposerObservers(composer: HTMLElement): void {
     containerRemovalObserver.observe(anchorContainer.parentElement, { childList: true })
   }
 
+  if (footerEl) {
+    footerMutationObserver = new MutationObserver(() => {
+      syncComposerState()
+    })
+    footerMutationObserver.observe(footerEl, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "aria-hidden", "inert"],
+    })
+  }
+
   if (typeof ResizeObserver !== "undefined") {
     composerResizeObserver = new ResizeObserver(() => {
       syncComposerState()
     })
-    composerResizeObserver.observe(anchorContainer)
-    if (composerBox !== anchorContainer) {
-      composerResizeObserver.observe(composerBox)
+    const resizeTargets = new Set<HTMLElement>([anchorContainer, composerBox])
+    if (footerEl) {
+      resizeTargets.add(footerEl)
+      const toolbarButtonsEl = footerEl.querySelector<HTMLElement>(
+        COMPOSER_TOOLBAR_BUTTONS_SELECTOR,
+      )
+      const suffixEl = footerEl.querySelector<HTMLElement>(COMPOSER_SUFFIX_SELECTOR)
+      if (toolbarButtonsEl) resizeTargets.add(toolbarButtonsEl)
+      if (suffixEl) resizeTargets.add(suffixEl)
+    }
+    for (const target of resizeTargets) {
+      composerResizeObserver.observe(target)
     }
   }
 }
@@ -247,14 +300,29 @@ function handleRuntimeMessage(request: ContentRequest): void {
   }
 }
 
+function handleScroll(event: Event): void {
+  if (!activeComposer) return
+  const target = event.target
+  if (target instanceof Node && target !== document && !target.contains(activeComposer)) {
+    return
+  }
+  hideTip()
+  scheduleRender()
+}
+
+function handleResize(): void {
+  hideTip()
+  scheduleRender()
+}
+
 function shutdownComposerTranslator(): void {
   if (isTerminated) return
   isTerminated = true
   document.removeEventListener("focusin", handleFocusIn, true)
   document.removeEventListener("input", handleInput, true)
   document.removeEventListener("keydown", handleKeyDown, true)
-  window.removeEventListener("resize", scheduleRender)
-  window.removeEventListener("scroll", scheduleRender, true)
+  window.removeEventListener("resize", handleResize)
+  window.removeEventListener("scroll", handleScroll, true)
   window.removeEventListener("pagehide", shutdownComposerTranslator)
   chrome.runtime?.onMessage?.removeListener?.(handleRuntimeMessage)
   detachComposerObservers()
@@ -277,8 +345,8 @@ export function startComposerTranslator(): void {
   document.addEventListener("focusin", handleFocusIn, true)
   document.addEventListener("input", handleInput, true)
   document.addEventListener("keydown", handleKeyDown, true)
-  window.addEventListener("resize", scheduleRender)
-  window.addEventListener("scroll", scheduleRender, { capture: true, passive: true })
+  window.addEventListener("resize", handleResize)
+  window.addEventListener("scroll", handleScroll, { capture: true, passive: true })
   window.addEventListener("pagehide", shutdownComposerTranslator, { once: true })
 
   chrome.runtime.onMessage.addListener(handleRuntimeMessage)
@@ -314,6 +382,38 @@ function isFocusInsidePanel(): boolean {
   if (document.activeElement !== host) return false
   const inner = shadow.activeElement
   return Boolean(inner && (inner === panelEl || panelEl.contains(inner)))
+}
+
+function hasPanelTextSelection(): boolean {
+  const shadowSelection = (
+    shadow as (ShadowRoot & { getSelection?: () => Selection | null }) | undefined
+  )?.getSelection?.()
+  if (shadowSelection && !shadowSelection.isCollapsed && shadowSelection.toString().trim()) {
+    return true
+  }
+  const winSelection = window.getSelection()
+  if (winSelection && !winSelection.isCollapsed && winSelection.toString().trim()) {
+    return true
+  }
+  return false
+}
+
+function handlePanelShortcut(event: KeyboardEvent): boolean {
+  if (!panelEl || !shadow || !isFocusInsidePanel()) return false
+  const shortcut = getComposerPanelShortcut(event)
+  if (!shortcut) return false
+  if (shortcut === "apply" && shadow.activeElement !== panelEl) return false
+  if (shortcut === "copy-mod" && hasPanelTextSelection()) return false
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.repeat) return true
+  const button = panelEl.querySelector<HTMLButtonElement>(
+    `button[data-action="${PANEL_SHORTCUT_ACTIONS[shortcut]}"]`,
+  )
+  if (button && !button.disabled) {
+    button.click()
+  }
+  return true
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
@@ -362,6 +462,7 @@ function handleKeyDown(event: KeyboardEvent): void {
     }
     return
   }
+  if (handlePanelShortcut(event)) return
   if (!isTranslateDraftShortcut(event)) return
 
   const target = event.target instanceof HTMLElement ? event.target : undefined
@@ -460,6 +561,8 @@ function isIgnoredComposerElement(element: HTMLElement): boolean {
     Boolean(element.closest(".ql-clipboard")) ||
     element.getAttribute("aria-hidden") === "true" ||
     Boolean(element.closest("[aria-hidden='true']")) ||
+    element.hasAttribute("inert") ||
+    Boolean(element.closest("[inert]")) ||
     element.getAttribute("contenteditable") === "false"
   )
 }
@@ -562,6 +665,7 @@ function ensureHost(): ShadowRoot {
   shadow.addEventListener("focusin", handleTipEnter)
   shadow.addEventListener("focusout", hideTip)
   shadow.addEventListener("click", hideTip)
+  shadow.addEventListener("scroll", hideTip, { capture: true, passive: true })
   document.body.append(host)
   triggerEl = undefined
   panelEl = undefined
@@ -572,10 +676,12 @@ function setStyleIfChanged(
   el: HTMLElement,
   prop: "top" | "left" | "width" | "bottom" | "maxHeight",
   value: string,
-): void {
+): boolean {
   if (el.style[prop] !== value) {
     el.style[prop] = value
+    return true
   }
+  return false
 }
 
 function render(): void {
@@ -642,13 +748,27 @@ function render(): void {
     )
   }
   triggerEl.classList.toggle("in-footer", layout.inFooter)
-  setStyleIfChanged(triggerEl, "top", `${layout.triggerTop}px`)
-  setStyleIfChanged(triggerEl, "left", `${layout.triggerLeft}px`)
-  triggerEl.disabled = Boolean(view?.loading || applying)
+  const triggerTopChanged = setStyleIfChanged(triggerEl, "top", `${layout.triggerTop}px`)
+  const triggerLeftChanged = setStyleIfChanged(triggerEl, "left", `${layout.triggerLeft}px`)
+  const triggerMoved = triggerTopChanged || triggerLeftChanged
+  const nextTriggerDisabled = Boolean(view?.loading || applying)
+  const triggerDisabledChanged = triggerEl.disabled !== nextTriggerDisabled
+  triggerEl.disabled = nextTriggerDisabled
+  if (
+    activeTipTarget === triggerEl &&
+    (triggerMoved || (triggerDisabledChanged && triggerEl.disabled))
+  ) {
+    hideTip()
+  }
 
   if (!view) {
-    panelEl?.remove()
-    panelEl = undefined
+    if (panelEl) {
+      if (activeTipTarget && panelEl.contains(activeTipTarget)) {
+        hideTip()
+      }
+      panelEl.remove()
+      panelEl = undefined
+    }
     return
   }
 
@@ -663,10 +783,29 @@ function render(): void {
     panelEl.setAttribute("aria-label", "Slacktor translation")
     root.append(panelEl)
   }
-  setStyleIfChanged(panelEl, "width", `${width}px`)
-  setStyleIfChanged(panelEl, "left", `${Math.max(4, layout.panelRect.right - width)}px`)
-  setStyleIfChanged(panelEl, "bottom", `${Math.max(0, window.innerHeight - edge)}px`)
-  setStyleIfChanged(panelEl, "maxHeight", `${Math.max(120, edge - 8)}px`)
+  const panelWidthChanged = setStyleIfChanged(panelEl, "width", `${width}px`)
+  const panelLeftChanged = setStyleIfChanged(
+    panelEl,
+    "left",
+    `${Math.max(4, layout.panelRect.right - width)}px`,
+  )
+  const panelBottomChanged = setStyleIfChanged(
+    panelEl,
+    "bottom",
+    `${Math.max(0, window.innerHeight - edge)}px`,
+  )
+  const panelMaxHeightChanged = setStyleIfChanged(
+    panelEl,
+    "maxHeight",
+    `${Math.max(120, edge - 8)}px`,
+  )
+  if (
+    (panelWidthChanged || panelLeftChanged || panelBottomChanged || panelMaxHeightChanged) &&
+    activeTipTarget &&
+    panelEl.contains(activeTipTarget)
+  ) {
+    hideTip()
+  }
   renderPanel(panelEl, composer)
   if (isNewPanel) {
     panelEl.focus({ preventScroll: true })
@@ -726,6 +865,17 @@ function getPanelAnchorRect(composerBox: HTMLElement, boxRect: DOMRect): RectBox
   const left = boxRect.left
   const right = boxRect.right
   const bottom = boxRect.bottom
+
+  const outerContainer = composerBox.closest<HTMLElement>(COMPOSER_OUTER_CONTAINER_SELECTOR)
+  if (outerContainer && !outerContainer.querySelector("[data-qa='message_container']")) {
+    const topBanner = outerContainer.querySelector<HTMLElement>(COMPOSER_TOP_BANNER_SELECTOR)
+    if (topBanner && !composerBox.contains(topBanner)) {
+      const bannerRect = topBanner.getBoundingClientRect()
+      if (isVisibleRect(bannerRect) && bannerRect.top < top && top - bannerRect.top <= 96) {
+        top = bannerRect.top
+      }
+    }
+  }
 
   const prev = composerBox.previousElementSibling
   if (prev instanceof HTMLElement && !prev.querySelector("[data-qa='message_container']")) {
@@ -798,21 +948,61 @@ function computeComposerLayout(composer: HTMLElement): ComposerLayout | undefine
   const effectiveBoxRect = isVisibleRect(rawBoxRect) ? rawBoxRect : inputRect
   const panelRect = getPanelAnchorRect(composerBox, effectiveBoxRect)
 
-  const buttons = collectVisibleFooterButtons(composerBox, composer)
+  const footerEl = composerBox.querySelector<HTMLElement>(COMPOSER_FOOTER_SELECTOR)
+  const suffixEl = footerEl?.querySelector<HTMLElement>(COMPOSER_SUFFIX_SELECTOR) ?? null
+
+  if (footerEl && suffixEl) {
+    const suffixButtons = collectVisibleFooterButtons(suffixEl, composer)
+    if (suffixButtons.length > 0) {
+      let rightClusterLeft = Infinity
+      let centerYSum = 0
+      for (const { rect } of suffixButtons) {
+        rightClusterLeft = Math.min(rightClusterLeft, rect.left)
+        centerYSum += (rect.top + rect.bottom) / 2
+      }
+      const rowCenterY = centerYSum / suffixButtons.length
+
+      let leftClusterRight = effectiveBoxRect.left
+      for (const { el, rect } of collectVisibleFooterButtons(footerEl, composer)) {
+        if (suffixEl.contains(el)) continue
+        if (Math.abs((rect.top + rect.bottom) / 2 - rowCenterY) <= FOOTER_ROW_TOLERANCE) {
+          leftClusterRight = Math.max(leftClusterRight, rect.right)
+        }
+      }
+
+      const candidateLeft = Math.round(rightClusterLeft - BUTTON_SIZE - FOOTER_BUTTON_GAP)
+      const candidateTop = Math.round(rowCenterY - BUTTON_SIZE / 2)
+      if (candidateLeft >= leftClusterRight + 4 && candidateLeft >= effectiveBoxRect.left + 4) {
+        return {
+          triggerTop: Math.max(4, candidateTop),
+          triggerLeft: Math.max(4, candidateLeft),
+          inFooter: true,
+          panelRect,
+        }
+      }
+
+      return {
+        triggerTop: Math.max(4, panelRect.top - BUTTON_SIZE - 4),
+        triggerLeft: Math.max(4, panelRect.right - BUTTON_SIZE - 4),
+        inFooter: false,
+        panelRect,
+      }
+    }
+  }
+
+  const buttonScope = footerEl ?? composerBox
+  const buttons = collectVisibleFooterButtons(buttonScope, composer)
   const sendCandidates = buttons.filter(
     ({ el, rect }) =>
       el.matches(COMPOSER_SEND_BUTTON_SELECTOR) &&
-      (composerBox === inputContainer || rect.top >= inputRect.bottom - FOOTER_ROW_TOLERANCE),
+      (Boolean(footerEl) ||
+        composerBox === inputContainer ||
+        rect.top >= inputRect.bottom - FOOTER_ROW_TOLERANCE),
   )
 
   let seed = sendCandidates.sort((a, b) => b.rect.right - a.rect.right)[0]
-  if (!seed) {
-    const footerEl = composerBox.querySelector<HTMLElement>(COMPOSER_FOOTER_SELECTOR)
-    if (footerEl) {
-      seed = collectVisibleFooterButtons(footerEl, composer).sort(
-        (a, b) => b.rect.right - a.rect.right,
-      )[0]
-    }
+  if (!seed && footerEl) {
+    seed = buttons.sort((a, b) => b.rect.right - a.rect.right)[0]
   }
   if (!seed && composerBox !== inputContainer) {
     seed = buttons
@@ -902,6 +1092,7 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
   const brand = document.createElement("span")
   brand.className = "brand"
   brand.textContent = "Slacktor"
+  const hints = getComposerPanelShortcutHints()
   const actions = document.createElement("div")
   actions.className = "actions"
   actions.append(
@@ -910,6 +1101,7 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
       icon: current.loading ? ICONS.LoaderCircle : ICONS.RotateCw,
       title: "Translate again",
       label: "Translate the current draft again",
+      shortcut: hints.retranslate,
       disabled: current.loading || applying,
       onClick: () => void translateDraft(),
     }),
@@ -918,6 +1110,7 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
       icon: ICONS.X,
       title: "Close",
       label: "Close the Slacktor translation",
+      shortcut: hints.close,
       onClick: closePanel,
     }),
   )
@@ -940,8 +1133,10 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
         preservedTokens: resultPreservedTokens,
         allowedUrls,
         copyLabel: `Copy ${result.targetLanguage} translation`,
+        copyShortcut: hints.copy,
         apply: {
           label: `Replace Slack draft with ${result.targetLanguage} translation`,
+          shortcut: hints.apply,
           disabled: current.loading || applying,
           onClick: () =>
             void applyTranslation(
@@ -962,6 +1157,7 @@ function renderPanel(panel: HTMLElement, composer: HTMLElement): void {
         preservedTokens: resultPreservedTokens,
         allowedUrls,
         copyLabel: `Copy ${result.backTranslationLanguage} translation`,
+        copyShortcut: hints.copyBack,
         copyDisabled: current.loading,
       }),
     )
@@ -994,6 +1190,7 @@ function iconButton(options: {
   icon: string
   title: string
   label: string
+  shortcut?: ComposerPanelShortcutHint
   disabled?: boolean
   onClick: () => void
 }): HTMLButtonElement {
@@ -1001,9 +1198,13 @@ function iconButton(options: {
   button.type = "button"
   button.dataset.action = options.action
   button.innerHTML = options.icon
-  button.title = options.title
-  button.dataset.tip = options.title
+  const tooltip = options.shortcut ? `${options.title} (${options.shortcut.label})` : options.title
+  button.title = tooltip
+  button.dataset.tip = tooltip
   button.setAttribute("aria-label", options.label)
+  if (options.shortcut) {
+    button.setAttribute("aria-keyshortcuts", options.shortcut.aria)
+  }
   button.disabled = Boolean(options.disabled)
   button.addEventListener("click", options.onClick)
   return button
@@ -1016,8 +1217,14 @@ function section(options: {
   preservedTokens: ComposerPreservedToken[]
   allowedUrls: ReadonlySet<string>
   copyLabel: string
+  copyShortcut?: ComposerPanelShortcutHint
   copyDisabled?: boolean
-  apply?: { label: string; disabled?: boolean; onClick: () => void }
+  apply?: {
+    label: string
+    shortcut?: ComposerPanelShortcutHint
+    disabled?: boolean
+    onClick: () => void
+  }
 }): HTMLElement {
   const wrapper = document.createElement("div")
   const head = document.createElement("div")
@@ -1033,6 +1240,7 @@ function section(options: {
       icon: copiedKey === options.key ? ICONS.Check : ICONS.Copy,
       title: "Copy",
       label: options.copyLabel,
+      shortcut: options.copyShortcut,
       disabled: options.copyDisabled,
       onClick: () => void copyText(options.key, options.text),
     }),
@@ -1044,6 +1252,7 @@ function section(options: {
         icon: ICONS.TextCursorInput,
         title: "Replace draft with translation",
         label: options.apply.label,
+        shortcut: options.apply.shortcut,
         disabled: options.apply.disabled,
         onClick: options.apply.onClick,
       }),
@@ -1331,6 +1540,7 @@ async function applyTranslation(
       return
     }
     if (view) view = { ...view, applyError: outcome.error }
+    if (panelEl?.isConnected) panelEl.focus({ preventScroll: true })
   } finally {
     applying = false
   }
@@ -1493,10 +1703,12 @@ async function replaceComposerText(
 }
 
 async function copyText(key: string, text: string): Promise<void> {
+  const prevFocus = shadow?.activeElement instanceof HTMLElement ? shadow.activeElement : undefined
   try {
     await navigator.clipboard.writeText(text)
   } catch {
     fallbackCopy(text)
+    prevFocus?.focus({ preventScroll: true })
   }
   copiedKey = key
   if (copiedTimer !== undefined) window.clearTimeout(copiedTimer)
@@ -1545,6 +1757,9 @@ function closePanel(): void {
   currentRequestId = undefined
   view = undefined
   if (panelEl) {
+    if (activeTipTarget && panelEl.contains(activeTipTarget)) {
+      hideTip()
+    }
     panelEl.remove()
     panelEl = undefined
   }

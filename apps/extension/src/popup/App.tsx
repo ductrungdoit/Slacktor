@@ -28,6 +28,11 @@ import { useQuickTranslator } from "@/hooks/useQuickTranslator"
 import { useSlackStats } from "@/hooks/useSlackStats"
 import { useThemeMode } from "@/hooks/useThemeMode"
 import { toast } from "@/hooks/useToast"
+import {
+  loadProviderDraft,
+  sameProviderDraftValues,
+  toProviderDraftValues,
+} from "@/lib/provider-draft"
 
 type TabKey = "quick" | "history" | "settings"
 
@@ -38,6 +43,7 @@ export function App() {
   const [pendingTab, setPendingTab] = useState<TabKey | null>(null)
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false)
   const settingsResetRef = useRef<(() => void) | undefined>(undefined)
+  const draftCheckedRef = useRef(false)
 
   const provider = useProviderSettings()
   const status = useProviderStatus(provider.savedConfigured)
@@ -73,6 +79,15 @@ export function App() {
   }
 
   useEffect(() => {
+    if (!provider.loaded || draftCheckedRef.current) return
+    draftCheckedRef.current = true
+    void loadProviderDraft().then((draft) => {
+      if (!draft || sameProviderDraftValues(draft, toProviderDraftValues(provider.saved))) return
+      setActiveTab((current) => (current === "quick" ? "settings" : current))
+    })
+  }, [provider.loaded, provider.saved])
+
+  useEffect(() => {
     if (provider.loaded) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -99,57 +114,59 @@ export function App() {
           hasProviderError={status.state === "error"}
         />
 
-        <Tabs
-          value={activeTab}
-          onValueChange={handleTabChange}
-          className="flex min-h-0 w-full flex-1 flex-col"
-        >
-          <div className="px-4">
-            <TabsList className="grid w-full grid-cols-3">
-              <TabsTrigger value="quick">
-                <Languages />
-                Translate
-              </TabsTrigger>
-              <TabsTrigger value="history">
-                <History />
-                History
-              </TabsTrigger>
-              <TabsTrigger value="settings">
-                <SettingsIcon />
-                Settings
-              </TabsTrigger>
-            </TabsList>
-          </div>
+        <main className="flex min-h-0 flex-1 flex-col">
+          <Tabs
+            value={activeTab}
+            onValueChange={handleTabChange}
+            className="flex min-h-0 w-full flex-1 flex-col"
+          >
+            <div className="px-4">
+              <TabsList className="grid w-full grid-cols-3">
+                <TabsTrigger value="quick">
+                  <Languages />
+                  Translate
+                </TabsTrigger>
+                <TabsTrigger value="history">
+                  <History />
+                  History
+                </TabsTrigger>
+                <TabsTrigger value="settings">
+                  <SettingsIcon />
+                  Settings
+                </TabsTrigger>
+              </TabsList>
+            </div>
 
-          <TabsContent value="quick" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <QuickTranslateTab quick={quick} />
-          </TabsContent>
-          <TabsContent value="history" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <HistoryTab
-              history={quick.history}
-              onRestore={(entry) => {
-                quick.restoreFromHistory(entry)
-                setActiveTab("quick")
-              }}
-              onDelete={quick.deleteHistoryEntry}
-              onClear={quick.clearHistory}
-            />
-          </TabsContent>
-          <TabsContent value="settings" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-            <SettingsTab
-              provider={provider}
-              quickLanguages={{
-                targetLanguage: quick.targetLanguage,
-                backTranslationLanguage: quick.backTranslationLanguage,
-              }}
-              onImportQuickLanguages={quick.setLanguages}
-              themeMode={themeMode}
-              onThemeModeChange={setThemeMode}
-              onDirtyChange={setSettingsDirty}
-              resetRef={settingsResetRef}
-            />
-          </TabsContent>
-        </Tabs>
+            <TabsContent value="quick" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+              <QuickTranslateTab quick={quick} />
+            </TabsContent>
+            <TabsContent value="history" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+              <HistoryTab
+                history={quick.history}
+                onRestore={(entry) => {
+                  quick.restoreFromHistory(entry)
+                  setActiveTab("quick")
+                }}
+                onDelete={quick.deleteHistoryEntry}
+                onClear={quick.clearHistory}
+              />
+            </TabsContent>
+            <TabsContent value="settings" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+              <SettingsTab
+                provider={provider}
+                quickLanguages={{
+                  targetLanguage: quick.targetLanguage,
+                  backTranslationLanguage: quick.backTranslationLanguage,
+                }}
+                onImportQuickLanguages={quick.setLanguages}
+                themeMode={themeMode}
+                onThemeModeChange={setThemeMode}
+                onDirtyChange={setSettingsDirty}
+                resetRef={settingsResetRef}
+              />
+            </TabsContent>
+          </Tabs>
+        </main>
 
         <Footer stats={slackStats.stats} unavailable={slackStats.unavailable} />
       </div>

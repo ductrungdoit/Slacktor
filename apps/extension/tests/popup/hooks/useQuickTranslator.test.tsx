@@ -577,4 +577,18 @@ describe("popup/hooks/useQuickTranslator", () => {
     expect(result.current.translating).toBe(false)
     expect(result.current.results).toBeUndefined()
   })
+
+  it("avoids default language conflict when Settings targetLanguage matches default Quick targetLanguage", async () => {
+    const chromeMock = getChromeMock()
+    chromeMock.storage.local.__seed({
+      "provider-settings": { targetLanguage: "Japanese" },
+    })
+
+    const { result } = renderHook(() => useQuickTranslator())
+    await waitFor(() => expect(result.current.loaded).toBe(true))
+
+    expect(result.current.backTranslationLanguage).toBe("Japanese")
+    expect(result.current.targetLanguage).toBe("English")
+    expect(result.current.targetLanguage).not.toBe(result.current.backTranslationLanguage)
+  })
 })

@@ -97,7 +97,7 @@ export function LogsDialog({ open, onOpenChange, logsState }: LogsDialogProps) {
                 >
                   <header className="text-muted-foreground flex items-center justify-between gap-2 text-[10px]">
                     <strong className="text-foreground truncate">{entry.scope}</strong>
-                    <time className="shrink-0">
+                    <time dateTime={new Date(entry.createdAt).toISOString()} className="shrink-0">
                       {new Date(entry.createdAt).toLocaleTimeString()}
                     </time>
                   </header>

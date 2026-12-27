@@ -14,7 +14,7 @@ import {
   THREAD_PANEL_SELECTOR,
 } from "./slack-adapter"
 export { THREAD_PANEL_SELECTOR } from "./slack-adapter"
-import { startSlackThemeSync } from "./slack-theme"
+import { startSlackThemeSync, stopSlackThemeSync } from "./slack-theme"
 import type { TranslationController } from "./translation-renderer"
 import { renderPlaceholder, setTranslationLanguage } from "./translation-renderer"
 
@@ -211,6 +211,7 @@ function shutdownObserver(): void {
   isObserverTerminated = true
   activeObserver?.disconnect()
   activeObserver = undefined
+  stopSlackThemeSync()
   if (queueRunTimer !== undefined) {
     window.clearTimeout(queueRunTimer)
     queueRunTimer = undefined
@@ -807,6 +808,7 @@ export function startMessageObserver(): MutationObserver {
       isObserverTerminated = true
       observer.disconnect()
       activeObserver = undefined
+      stopSlackThemeSync()
       if (queueRunTimer !== undefined) {
         window.clearTimeout(queueRunTimer)
         queueRunTimer = undefined

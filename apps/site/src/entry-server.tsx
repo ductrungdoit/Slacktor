@@ -33,7 +33,9 @@ export function renderDocument(template: string, pageId: SitePageId): string {
     <SiteLayout activePage={page.id}>{PAGE_COMPONENTS[page.id]()}</SiteLayout>,
   )
 
-  return template.replace("<!--site-head-->", renderHead(page)).replace("<!--site-body-->", body)
+  return template
+    .replace("<!--site-head-->", () => renderHead(page))
+    .replace("<!--site-body-->", () => body)
 }
 
 function renderHead(page: SitePage): string {

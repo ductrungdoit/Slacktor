@@ -47,6 +47,7 @@ describe("shared/slack-format", () => {
     expect(wrapInlineFormat(" hello ", "*")).toBe(" *hello* ")
     expect(wrapInlineFormat("   ", "*")).toBe("   ")
     expect(wrapInlineCode("a`b")).toBe("``a`b``")
+    expect(wrapInlineCode("a``b")).toBe("```a``b```")
     expect(wrapCodeFence("echo hi\n")).toBe("```\necho hi\n```")
     expect(wrapCodeFence("```js\ncode\n```")).toBe("````\n```js\ncode\n```\n````")
     expect(wrapCodeFence("````\n```js\ncode\n```\n````")).toBe(
@@ -80,5 +81,17 @@ describe("shared/slack-format", () => {
       '<ul><li>First<ol start="3"><li>Sub</li></ol></li></ul><ol><li>Switched</li></ol>',
     )
     expect(builder.isOpen()).toBe(false)
+  })
+
+  it("handles long unclosed backticks in linear time and resists PUA fence sentinel injection", () => {
+    const adversarial = `${"`".repeat(4000)}${"a".repeat(30000)}\\nnext`
+    const start = performance.now()
+    const normalized = normalizeTranslatedLineBreaks(adversarial, { decodeEscapedNewlines: true })
+    expect(performance.now() - start).toBeLessThan(100)
+    expect(normalized.endsWith("\nnext")).toBe(true)
+
+    const puaInput = "Note \uE0040\uE005 and \uE004FENCE_0\uE005\n```\n- a\n\n- b\n```"
+    const collapsed = collapseListBlankLines(puaInput)
+    expect(collapsed).toBe(puaInput)
   })
 })

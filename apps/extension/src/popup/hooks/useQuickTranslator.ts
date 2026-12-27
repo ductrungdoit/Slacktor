@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import {
   DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE,
   DEFAULT_QUICK_TARGET_LANGUAGE,
+  resolveQuickLanguages,
 } from "../../shared/languages"
 import type { QuickTranslateResponse } from "../../shared/messages"
 import {
@@ -299,16 +300,17 @@ export function useQuickTranslator() {
         if (!mountedRef.current) return
         const storedQuick = (stored[QUICK_UI_KEY] ?? {}) as Partial<QuickUiState>
         const storedSettings = stored[SETTINGS_KEY] as Partial<ProviderSettings> | undefined
-        const fallbackBackLanguage =
-          typeof storedSettings?.targetLanguage === "string" && storedSettings.targetLanguage.trim()
-            ? storedSettings.targetLanguage.trim()
-            : DEFAULT_QUICK_BACK_TRANSLATION_LANGUAGE
-        const backTranslationLanguage =
-          typeof storedQuick.backTranslationLanguage === "string" &&
-          storedQuick.backTranslationLanguage.trim()
-            ? storedQuick.backTranslationLanguage.trim()
-            : fallbackBackLanguage
-        let next: QuickUiState = { ...INITIAL_STATE, ...storedQuick, backTranslationLanguage }
+        const resolvedLanguages = resolveQuickLanguages({
+          storedTarget: storedQuick.targetLanguage,
+          storedBack: storedQuick.backTranslationLanguage,
+          fallbackBack: storedSettings?.targetLanguage,
+        })
+        let next: QuickUiState = {
+          ...INITIAL_STATE,
+          ...storedQuick,
+          targetLanguage: resolvedLanguages.targetLanguage,
+          backTranslationLanguage: resolvedLanguages.backTranslationLanguage,
+        }
         const retainedHistory = retainRecentHistory(next.history)
         const shouldClearDraft =
           next.clearAfterClose &&

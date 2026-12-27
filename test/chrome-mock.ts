@@ -21,7 +21,6 @@ function cloneValue<T>(value: T): T {
 }
 
 export function createChromeMock() {
-  const storageData = new Map<string, unknown>()
   const storageListeners = new Set<StorageChangeListener>()
   const messageListeners = new Set<RuntimeMessageListener>()
   const installedListeners = new Set<InstalledListener>()
@@ -76,83 +75,86 @@ export function createChromeMock() {
     sender: Partial<chrome.runtime.MessageSender> = defaultSender,
   ): Promise<unknown> => dispatchRuntimeMessageWithMeta(message, sender).then((r) => r.response)
 
-  const localStorageArea = {
-    get: vi.fn(
-      async (
-        keys?: string | string[] | Record<string, unknown> | null,
-      ): Promise<Record<string, unknown>> => {
-        if (keys === undefined || keys === null) {
-          const all: Record<string, unknown> = {}
-          for (const [key, value] of storageData.entries()) {
-            all[key] = cloneValue(value)
-          }
-          return all
-        }
-        if (typeof keys === "string") {
-          return storageData.has(keys) ? { [keys]: cloneValue(storageData.get(keys)) } : {}
-        }
-        if (Array.isArray(keys)) {
-          const result: Record<string, unknown> = {}
-          for (const key of keys) {
-            if (storageData.has(key)) {
-              result[key] = cloneValue(storageData.get(key))
+  const createStorageArea = (areaName: "local" | "session") => {
+    const storageData = new Map<string, unknown>()
+    return {
+      get: vi.fn(
+        async (
+          keys?: string | string[] | Record<string, unknown> | null,
+        ): Promise<Record<string, unknown>> => {
+          if (keys === undefined || keys === null) {
+            const all: Record<string, unknown> = {}
+            for (const [key, value] of storageData.entries()) {
+              all[key] = cloneValue(value)
             }
+            return all
+          }
+          if (typeof keys === "string") {
+            return storageData.has(keys) ? { [keys]: cloneValue(storageData.get(keys)) } : {}
+          }
+          if (Array.isArray(keys)) {
+            const result: Record<string, unknown> = {}
+            for (const key of keys) {
+              if (storageData.has(key)) {
+                result[key] = cloneValue(storageData.get(key))
+              }
+            }
+            return result
+          }
+          const result: Record<string, unknown> = {}
+          for (const [key, defaultValue] of Object.entries(keys)) {
+            result[key] = storageData.has(key)
+              ? cloneValue(storageData.get(key))
+              : cloneValue(defaultValue)
           }
           return result
+        },
+      ),
+      set: vi.fn(async (items: Record<string, unknown>): Promise<void> => {
+        const changes: Record<string, chrome.storage.StorageChange> = {}
+        for (const [key, newValue] of Object.entries(items)) {
+          const oldValue = storageData.has(key) ? cloneValue(storageData.get(key)) : undefined
+          const clonedNew = cloneValue(newValue)
+          storageData.set(key, clonedNew)
+          changes[key] = { oldValue, newValue: cloneValue(clonedNew) }
         }
-        const result: Record<string, unknown> = {}
-        for (const [key, defaultValue] of Object.entries(keys)) {
-          result[key] = storageData.has(key)
-            ? cloneValue(storageData.get(key))
-            : cloneValue(defaultValue)
+        dispatchStorageChanges(changes, areaName)
+      }),
+      remove: vi.fn(async (keys: string | string[]): Promise<void> => {
+        const keyList = Array.isArray(keys) ? keys : [keys]
+        const changes: Record<string, chrome.storage.StorageChange> = {}
+        for (const key of keyList) {
+          if (storageData.has(key)) {
+            const oldValue = cloneValue(storageData.get(key))
+            storageData.delete(key)
+            changes[key] = { oldValue, newValue: undefined }
+          }
         }
-        return result
+        dispatchStorageChanges(changes, areaName)
+      }),
+      clear: vi.fn(async (): Promise<void> => {
+        const changes: Record<string, chrome.storage.StorageChange> = {}
+        for (const [key, value] of storageData.entries()) {
+          changes[key] = { oldValue: cloneValue(value), newValue: undefined }
+        }
+        storageData.clear()
+        dispatchStorageChanges(changes, areaName)
+      }),
+      setAccessLevel: vi.fn(async () => undefined),
+      __seed(data: Record<string, unknown>) {
+        storageData.clear()
+        for (const [key, value] of Object.entries(data)) {
+          storageData.set(key, cloneValue(value))
+        }
       },
-    ),
-    set: vi.fn(async (items: Record<string, unknown>): Promise<void> => {
-      const changes: Record<string, chrome.storage.StorageChange> = {}
-      for (const [key, newValue] of Object.entries(items)) {
-        const oldValue = storageData.has(key) ? cloneValue(storageData.get(key)) : undefined
-        const clonedNew = cloneValue(newValue)
-        storageData.set(key, clonedNew)
-        changes[key] = { oldValue, newValue: cloneValue(clonedNew) }
-      }
-      dispatchStorageChanges(changes, "local")
-    }),
-    remove: vi.fn(async (keys: string | string[]): Promise<void> => {
-      const keyList = Array.isArray(keys) ? keys : [keys]
-      const changes: Record<string, chrome.storage.StorageChange> = {}
-      for (const key of keyList) {
-        if (storageData.has(key)) {
-          const oldValue = cloneValue(storageData.get(key))
-          storageData.delete(key)
-          changes[key] = { oldValue, newValue: undefined }
+      __getData(): Record<string, unknown> {
+        const all: Record<string, unknown> = {}
+        for (const [key, value] of storageData.entries()) {
+          all[key] = cloneValue(value)
         }
-      }
-      dispatchStorageChanges(changes, "local")
-    }),
-    clear: vi.fn(async (): Promise<void> => {
-      const changes: Record<string, chrome.storage.StorageChange> = {}
-      for (const [key, value] of storageData.entries()) {
-        changes[key] = { oldValue: cloneValue(value), newValue: undefined }
-      }
-      storageData.clear()
-      dispatchStorageChanges(changes, "local")
-    }),
-    setAccessLevel: vi.fn(async () => undefined),
-    __seed(data: Record<string, unknown>) {
-      storageData.clear()
-      for (const [key, value] of Object.entries(data)) {
-        storageData.set(key, cloneValue(value))
-      }
-    },
-    __getData(): Record<string, unknown> {
-      const all: Record<string, unknown> = {}
-      for (const [key, value] of storageData.entries()) {
-        all[key] = cloneValue(value)
-      }
-      return all
-    },
+        return all
+      },
+    }
   }
 
   const runtime = {
@@ -214,7 +216,8 @@ export function createChromeMock() {
   }
 
   const storage = {
-    local: localStorageArea,
+    local: createStorageArea("local"),
+    session: createStorageArea("session"),
     onChanged: {
       addListener: vi.fn((listener: StorageChangeListener) => {
         storageListeners.add(listener)

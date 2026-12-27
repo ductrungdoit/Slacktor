@@ -56,6 +56,10 @@ describe("ui/layout-and-navigation", () => {
     expect(tablist).toHaveAttribute("aria-orientation", "vertical")
     expect(screen.getByText("Content 1")).toBeVisible()
 
+    const tab1 = screen.getByRole("tab", { name: "Tab 1" })
+    expect(tab1.className).toContain("text-muted-foreground")
+    expect(tab1.className).not.toContain("text-foreground/60")
+
     await user.click(screen.getByRole("tab", { name: "Tab 2" }))
     expect(screen.getByText("Content 2")).toBeVisible()
   })

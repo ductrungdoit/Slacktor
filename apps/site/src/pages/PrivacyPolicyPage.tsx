@@ -77,6 +77,11 @@ export function PrivacyPolicyPage() {
           <ul>
             <li>Provider settings and API keys are stored in Chrome local extension storage.</li>
             <li>
+              Unsaved Provider form edits, including an API key you have typed but not saved, are
+              kept temporarily in Chrome session extension storage so they survive closing the
+              popup. They are cleared when you save, discard, or quit Chrome.
+            </li>
+            <li>
               Slack thread context is stored locally in IndexedDB and retained for up to 30 days
               after the thread's last observed activity.
             </li>

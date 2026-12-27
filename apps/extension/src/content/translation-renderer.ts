@@ -4,8 +4,11 @@ import {
   applyInlineFormattingHtml,
   collapseListBlankLines,
   createMarkdownListBuilder,
+  createSafeTokenDelimiter,
   escapeHtml,
+  escapeRegExpLiteral,
   LIST_LINE_REGEX,
+  replaceInlineCodeSpans,
 } from "../shared/slack-format"
 import { SLACKTOR_COLORS } from "../shared/theme"
 import { type RawSlackMessage, SAME_LANGUAGE_SENTINEL } from "../shared/types"
@@ -311,7 +314,7 @@ export function renderPlaceholder(
     result.style.marginLeft = "0"
     result.style.fontSize = "12px"
     result.style.fontStyle = "italic"
-    result.style.opacity = "0.75"
+    result.style.opacity = ""
     result.textContent = "Already in target language"
   }
 
@@ -720,7 +723,7 @@ export function renderPlaceholder(
       result.style.marginLeft = "0"
       result.style.fontSize = "12px"
       result.style.fontStyle = "italic"
-      result.style.opacity = "0.75"
+      result.style.opacity = ""
       result.textContent = reason
     },
     markSameLanguage,
@@ -761,7 +764,7 @@ export function renderPlaceholder(
       result.style.marginLeft = "0"
       result.style.fontSize = "12px"
       result.style.fontStyle = "italic"
-      result.style.opacity = "0.75"
+      result.style.opacity = ""
       result.textContent = "Message edited"
     },
     isQueued: () => Boolean(prioritize),
@@ -833,6 +836,11 @@ function ensureSlacktorStyles(): void {
 }
 .slacktor-translation__content {
   line-height: 1.45;
+}
+[data-slacktor-translation] button:focus-visible {
+  outline: 2px solid ${SLACKTOR_COLORS.primary};
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 .slacktor-translation__content .slacktor-list + .c-mrkdwn__br {
   margin-top: -4px;
@@ -1071,9 +1079,9 @@ function createCopyButton(getText: () => string): HTMLButtonElement {
     const rawText = getText()
     if (!rawText) return
     const text = rawText
-      .replace(/\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(slack:\/\/(?:[^()\s]+|\([^()\s]*\))+\)/g, "$1")
+      .replace(/\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(slack:\/\/(?:[^()\s]|\([^()\s]*\))+\)/g, "$1")
       .replace(
-        /\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\((?:https?:\/\/|mailto:)(?:[^()\s]+|\([^()\s]*\))+\)/g,
+        /\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\((?:https?:\/\/|mailto:)(?:[^()\s]|\([^()\s]*\))+\)/g,
         "$1",
       )
       .replace(/\[(@[^\]\n]+)\]/g, "$1")
@@ -1319,6 +1327,156 @@ function parseMarkdownLists(text: string): string {
   return result.join("\n")
 }
 
+function extractFencedCodeBlocks(text: string, createToken: (html: string) => string): string {
+  const lines = text.split(/\r?\n/)
+  const out: string[] = []
+  const openFenceRegex = /^([ \t\u00A0]*>+[ \t\u00A0]*)?(`{3,})(?:[a-zA-Z0-9_-]+)?[ \t]*$/
+  const inlineFencePrefixRegex = /^([ \t\u00A0]*>+[ \t\u00A0]*)?(`{3,})/
+  const closeFenceRegex = /^([ \t\u00A0]*>+[ \t\u00A0]*)?(`{3,})[ \t]*$/
+
+  const buildCodeBlockHtml = (code: string): string =>
+    `<pre class="c-mrkdwn__pre p-rich_text_preformatted" style="background:rgba(128,128,128,0.14);border:1px solid rgba(128,128,128,0.22);color:currentColor;border-radius:4px;padding:6px 8px;margin:6px 0;font-family:Monaco,Menlo,Consolas,Courier,monospace;font-size:12px;line-height:1.4;overflow-x:auto;"><code>${escapeHtml(code)}</code></pre>`
+
+  // Once a scan to EOF proves no closing fence of length >= minUnclosedFenceLen exists,
+  // later opening fences of at least that length cannot close either (prevents O(L^2) scans).
+  let minUnclosedFenceLen = Infinity
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+
+    const openMatch = line.match(openFenceRegex)
+    if (!openMatch) {
+      // Zero-backtracking single-line fenced block like ```code```
+      const prefixMatch = line.match(inlineFencePrefixRegex)
+      if (prefixMatch) {
+        const quotePrefix = prefixMatch[1] ?? ""
+        const fence = prefixMatch[2]!
+        const trimmedEnd = line.trimEnd()
+        const bodyStart = prefixMatch[0].length
+        const bodyEnd = trimmedEnd.length - fence.length
+        if (bodyEnd > bodyStart && trimmedEnd.endsWith(fence) && trimmedEnd[bodyEnd - 1] !== "`") {
+          const body = trimmedEnd.slice(bodyStart, bodyEnd)
+          let hasEarlierClosingFence = false
+          let searchPos = 0
+          while (searchPos < body.length) {
+            const tickPos = body.indexOf("`", searchPos)
+            if (tickPos < 0) break
+            let runEnd = tickPos + 1
+            while (runEnd < body.length && body.charCodeAt(runEnd) === 0x60) runEnd += 1
+            if (runEnd - tickPos === fence.length) {
+              hasEarlierClosingFence = true
+              break
+            }
+            searchPos = runEnd
+          }
+          if (!hasEarlierClosingFence) {
+            const trimmedCode = body.trim()
+            if (trimmedCode) {
+              out.push(`${quotePrefix}${createToken(buildCodeBlockHtml(trimmedCode))}`)
+            }
+            i += 1
+            continue
+          }
+        }
+      }
+      out.push(line)
+      i += 1
+      continue
+    }
+
+    const initialQuotePrefix = openMatch[1] ?? ""
+    let fenceLen = openMatch[2]!.length
+    if (fenceLen >= minUnclosedFenceLen) {
+      out.push(line)
+      i += 1
+      continue
+    }
+
+    let startBodyIdx = i + 1
+    let isDoubleWrapped = false
+
+    // Collapse LLM double-wrapped fences:
+    // ```
+    // ```lang
+    // ...
+    // ```
+    // ```
+    if (fenceLen === 3 && startBodyIdx < lines.length) {
+      const nextOpen = lines[startBodyIdx]!.match(openFenceRegex)
+      if (nextOpen && nextOpen[2]!.length === 3) {
+        let j = startBodyIdx + 1
+        while (j < lines.length) {
+          const closeCandidate = lines[j]!.match(closeFenceRegex)
+          if (closeCandidate && closeCandidate[2]!.length === 3) {
+            const outerClose = j + 1 < lines.length ? lines[j + 1]!.match(closeFenceRegex) : null
+            if (outerClose && outerClose[2]!.length === 3) {
+              isDoubleWrapped = true
+              startBodyIdx += 1
+              fenceLen = 3
+            }
+            break
+          }
+          j += 1
+        }
+      }
+    }
+
+    let closeIdx = -1
+    let closingQuotePrefix = ""
+    for (let j = startBodyIdx; j < lines.length; j += 1) {
+      const closeMatch = lines[j]!.match(closeFenceRegex)
+      if (closeMatch && closeMatch[2]!.length >= fenceLen) {
+        closeIdx = j
+        closingQuotePrefix = closeMatch[1] ?? ""
+        break
+      }
+    }
+
+    if (closeIdx < 0) {
+      minUnclosedFenceLen = Math.min(minUnclosedFenceLen, fenceLen)
+      out.push(line)
+      i += 1
+      continue
+    }
+
+    const innerLines = lines.slice(startBodyIdx, closeIdx)
+    let effectiveQuotePrefix = initialQuotePrefix
+    if (!effectiveQuotePrefix) {
+      let prevNonEmptyLine = ""
+      for (let k = out.length - 1; k >= 0; k -= 1) {
+        if (out[k]!.trim().length > 0) {
+          prevNonEmptyLine = out[k]!
+          break
+        }
+      }
+      const prevQuoteMatch = prevNonEmptyLine.match(/^([ \t\u00A0]*>+[ \t\u00A0]*)/)
+      const nonEmptyInner = innerLines.filter((l) => l.trim().length > 0)
+      const allInnerLinesQuoted =
+        nonEmptyInner.length > 0 && nonEmptyInner.every((l) => /^[ \t\u00A0]*>+/.test(l))
+      if (closingQuotePrefix) {
+        effectiveQuotePrefix = closingQuotePrefix
+      } else if (prevQuoteMatch && allInnerLinesQuoted) {
+        effectiveQuotePrefix = prevQuoteMatch[1]!
+      }
+    }
+
+    let cleanedLines = innerLines
+    const quoteDepth = (effectiveQuotePrefix.match(/>/g) ?? []).length
+    if (quoteDepth > 0) {
+      const lineQuoteRegex = new RegExp(`^[ \\t\\u00A0]*(?:>[ \\t\\u00A0]?){1,${quoteDepth}}`)
+      cleanedLines = cleanedLines.map((inner) => inner.replace(lineQuoteRegex, ""))
+    }
+
+    const trimmedCode = cleanedLines.join("\n").trim()
+    if (trimmedCode) {
+      out.push(`${effectiveQuotePrefix}${createToken(buildCodeBlockHtml(trimmedCode))}`)
+    }
+    i = closeIdx + (isDoubleWrapped ? 2 : 1)
+  }
+
+  return out.join("\n")
+}
+
 export function formatTranslationHtml(text: string): string {
   // Strip any trailing edited badges
   let processed = text.replace(/(?:^|\s*)\((?:edited|đã chỉnh sửa|編集済み)\)\s*$/gi, "").trim()
@@ -1329,87 +1487,38 @@ export function formatTranslationHtml(text: string): string {
   // Collapse redundant blank lines between consecutive list items
   processed = collapseListBlankLines(processed)
 
+  const { prefix: tokenPrefix, suffix: tokenSuffix } = createSafeTokenDelimiter(processed)
+  const tokenRegex = new RegExp(
+    `${escapeRegExpLiteral(tokenPrefix)}(\\d+)${escapeRegExpLiteral(tokenSuffix)}`,
+    "g",
+  )
   const tokens: string[] = []
   const createToken = (html: string): string => {
-    const id = `\uE000${tokens.length}\uE001`
+    const id = `${tokenPrefix}${tokens.length}${tokenSuffix}`
     tokens.push(html)
     return id
   }
 
-  // 2. Extract and preserve multi-line code blocks before escaping
-  processed = processed.replace(
-    /(^|\r?\n)([ \t\u00A0]*>+[ \t\u00A0]*)?```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n(?:[ \t\u00A0]*>+[ \t\u00A0]*)?```([a-zA-Z0-9_-]+)?[ \t]*\r?\n([\s\S]*?)\r?\n(?:[ \t\u00A0]*>+[ \t\u00A0]*)?```[ \t]*\r?\n(?:[ \t\u00A0]*>+[ \t\u00A0]*)?```(?=[ \t]*(?:\r?\n|$))/g,
-    "$1$2```$3\n$4\n$2```",
-  )
-  processed = processed.replace(
-    /(^|\r?\n)?([ \t\u00A0]*>+[ \t\u00A0]*)?(`{3,})(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n?([\s\S]*?)\3(?!`)[ \t]*(?=\r?\n|$)/g,
-    (
-      _match,
-      leadingBreak: string | undefined,
-      quotePrefix: string | undefined,
-      _fence: string,
-      rawCode: string,
-      offset: number,
-      fullText: string,
-    ) => {
-      let effectiveQuotePrefix = quotePrefix ?? ""
-      if (!effectiveQuotePrefix && leadingBreak !== undefined) {
-        const beforeText = fullText.slice(0, offset)
-        const prevLines = beforeText.split(/\r?\n/).filter((l) => l.trim().length > 0)
-        const prevLine = prevLines[prevLines.length - 1] ?? ""
-        const prevQuoteMatch = prevLine.match(/^([ \t\u00A0]*>+[ \t\u00A0]*)/)
-        const closingFenceQuoteMatch = rawCode.match(/\r?\n([ \t\u00A0]*>+[ \t\u00A0]*)$/)
-        const innerLines = rawCode.split(/\r?\n/).filter((l) => l.trim().length > 0)
-        const allInnerLinesQuoted =
-          innerLines.length > 0 && innerLines.every((l) => /^[ \t\u00A0]*>+/.test(l))
-        if (closingFenceQuoteMatch) {
-          effectiveQuotePrefix = closingFenceQuoteMatch[1]
-        } else if (prevQuoteMatch && allInnerLinesQuoted) {
-          effectiveQuotePrefix = prevQuoteMatch[1]
-        }
-      }
-
-      let cleanedCode = rawCode
-      const quoteDepth = (effectiveQuotePrefix.match(/>/g) ?? []).length
-      if (quoteDepth > 0) {
-        cleanedCode = cleanedCode.replace(/\r?\n[ \t\u00A0]*>+[ \t\u00A0]*$/, "")
-        const lineQuoteRegex = new RegExp(`^[ \\t\\u00A0]*(?:>[ \\t\\u00A0]?){1,${quoteDepth}}`)
-        cleanedCode = cleanedCode
-          .split(/\r?\n/)
-          .map((line) => line.replace(lineQuoteRegex, ""))
-          .join("\n")
-      }
-
-      const trimmedCode = cleanedCode.trim()
-      if (!trimmedCode) return ""
-      const escaped = escapeHtml(trimmedCode)
-      const token = createToken(
-        `<pre class="c-mrkdwn__pre p-rich_text_preformatted" style="background:rgba(128,128,128,0.14);border:1px solid rgba(128,128,128,0.22);color:currentColor;border-radius:4px;padding:6px 8px;margin:6px 0;font-family:Monaco,Menlo,Consolas,Courier,monospace;font-size:12px;line-height:1.4;overflow-x:auto;"><code>${escaped}</code></pre>`,
-      )
-      return `${leadingBreak ?? ""}${effectiveQuotePrefix}${token}`
-    },
-  )
+  // 2. Extract and preserve multi-line code blocks before escaping (linear O(N) scan)
+  processed = extractFencedCodeBlocks(processed, createToken)
 
   // 3. Escape HTML of the remaining text
   processed = escapeHtml(processed)
 
-  // 4. Inline code: `code` or ``code with `backtick` ``
-  processed = processed.replace(
-    /``([^\n]+?)``|`([^`\n]+)`/g,
-    (_match, doubleCode?: string, singleCode?: string) => {
-      const rawCode = doubleCode !== undefined ? doubleCode.trim() : (singleCode ?? "")
-      const code = rawCode
-        .replace(/^(\*{1,2})([^*\s\n][^*\n]*?)\1$/, "$2")
-        .replace(/^_([^_\s\n][^_\n]*?)_$/, "$1")
-      return createToken(
-        `<code class="c-mrkdwn__code" style="background:rgba(128,128,128,0.14);border:1px solid rgba(128,128,128,0.22);color:currentColor;padding:1.5px 5px;border-radius:4px;font-family:Monaco,Menlo,Consolas,Courier,monospace;font-size:12px;">${code}</code>`,
-      )
-    },
-  )
+  // 4. Inline code: `code`, ``code with `backtick` ``, or longer backtick runs (linear O(N))
+  processed = replaceInlineCodeSpans(processed, (rawSpan, delimiterLength) => {
+    const rawCode = delimiterLength >= 2 ? rawSpan.trim() : rawSpan
+    const code = rawCode
+      .replace(/^(\*{1,2})([^*\s\n][^*\n]*?)\1$/, "$2")
+      .replace(/^_([^_\s\n][^_\n]*?)_$/, "$1")
+    return createToken(
+      `<code class="c-mrkdwn__code" style="background:rgba(128,128,128,0.14);border:1px solid rgba(128,128,128,0.22);color:currentColor;padding:1.5px 5px;border-radius:4px;font-family:Monaco,Menlo,Consolas,Courier,monospace;font-size:12px;">${code}</code>`,
+    )
+  })
 
   // 5. Markdown links: [label](url) -> non-clickable styled span
   processed = processed.replace(
-    /\[((?:\[[^\]\n]*\]|[^\]\n])+)\]\(((?:https?:\/\/|mailto:|slack:\/\/)(?:[^\s()<>"]+|\([^\s()<>"]*\))+)\)/g,
+    /\[((?:\[[^[\]\n]*\]|[^[\]\n])+)\]\(((?:https?:\/\/|mailto:|slack:\/\/)(?:[^\s()<>"]|\([^\s()<>"]*\))+)\)/g,
     (_match, label: string, url: string) => {
       if (url === "slack://file" || url.includes(".slack.com/files/")) {
         const fileName =
@@ -1440,15 +1549,18 @@ export function formatTranslationHtml(text: string): string {
     },
   )
 
-  // 6. Slack mrkdwn links: &lt;url|label&gt; -> non-clickable styled span
+  // 6. Slack mrkdwn links: &lt;url|label&gt; or bare &lt;url&gt; -> non-clickable styled span
+  // Disjoint alternations keep scanning strictly O(N) while supporting HTML-escaped
+  // entities (&amp;, &quot;, &#39;) inside labels and query strings.
   processed = processed.replace(
-    /&lt;((?:https?:\/\/|mailto:|slack:\/\/)[^\s|]+)\|([^&]+)&gt;/g,
-    (_match, url: string, label: string) => {
+    /&lt;((?:https?:\/\/|mailto:|slack:\/\/)(?:[^\s|&]|&(?:amp|#39);)+)(?:\|((?:[^&\n]|&(?:amp|quot|#39);)+))?&gt;/g,
+    (_match, url: string, label?: string) => {
+      const displayLabel = label ?? url
       if (url === "slack://file" || url.includes(".slack.com/files/")) {
         const fileName =
-          label.startsWith("http://") || label.startsWith("https://")
-            ? extractEscapedFileNameFromUrl(label)
-            : label
+          displayLabel.startsWith("http://") || displayLabel.startsWith("https://")
+            ? extractEscapedFileNameFromUrl(displayLabel)
+            : displayLabel
         return createToken(createFilePill(fileName))
       }
       if (
@@ -1459,23 +1571,23 @@ export function formatTranslationHtml(text: string): string {
         return ""
       }
       const isMention =
-        label.startsWith("@") ||
+        displayLabel.startsWith("@") ||
         url === "slack://mention" ||
         url.includes("/team/") ||
         url.includes("/user/")
       if (isMention) {
-        return createToken(createMentionBadge(label))
+        return createToken(createMentionBadge(displayLabel))
       }
-      if (label.startsWith("#") || url === "slack://channel") {
-        return createToken(createChannelBadge(label))
+      if (displayLabel.startsWith("#") || url === "slack://channel") {
+        return createToken(createChannelBadge(displayLabel))
       }
-      return createToken(createLinkPill(label.replace(/^mailto:/i, "")))
+      return createToken(createLinkPill(displayLabel.replace(/^mailto:/i, "")))
     },
   )
 
   // 7. Slack mrkdwn channel links: &lt;#C123|channel-name&gt;
   processed = processed.replace(
-    /&lt;#[A-Z0-9]+(?:\|([^&]+))?&gt;/g,
+    /&lt;#[A-Z0-9]+(?:\|((?:[^&\n]|&(?:amp|quot|#39);)+))?&gt;/g,
     (_match, channelName?: string) => {
       const name = channelName ? `#${channelName}` : "#channel"
       return createToken(createChannelBadge(name))
@@ -1483,8 +1595,10 @@ export function formatTranslationHtml(text: string): string {
   )
 
   // 8. Raw URLs: https://... or http://... -> non-clickable styled span
+  // Runs after escapeHtml(), so stop before HTML-escaped delimiters (&quot;, &lt;, &gt;)
+  // while still matching &amp; / &#39; and balanced parenthesized segments in O(N).
   processed = processed.replace(
-    /(^|[\s(])(https?:\/\/(?:[^\s()<>"'`]+|\([^\s()<>"'`]*\))+)/g,
+    /(^|[\s(])(https?:\/\/(?:[^\s()&`]|&(?:amp|#39);|\((?:[^\s()&`]|&(?:amp|#39);)*\))+)/g,
     (_match, prefix: string, url: string) => {
       if (url.includes(".slack.com/files/")) {
         const fileName = extractEscapedFileNameFromUrl(url)
@@ -1507,7 +1621,7 @@ export function formatTranslationHtml(text: string): string {
   // Plain-text email addresses (not wrapped in [email](slack://email) by slack-adapter)
   // were not links in the original Slack message and must remain plain text.
   processed = processed.replace(
-    /(^|[\s(])mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?=[.,!?;:\s)]|$)/g,
+    /(^|[\s(])mailto:([a-zA-Z0-9._%+-]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?=[.,!?;:\s)]|$)/g,
     (_match, prefix: string, email: string) => {
       const token = createToken(createLinkPill(email))
       return `${prefix}${token}`
@@ -1758,7 +1872,7 @@ export function formatTranslationHtml(text: string): string {
   processed = processed.replace(/(?:^|\s*)\((?:edited|đã chỉnh sửa|編集済み)\)\s*$/gi, "").trim()
 
   // 18. Restore all tokens in one pass
-  processed = processed.replace(/\uE000(\d+)\uE001/g, (_match, index: string) => {
+  processed = processed.replace(tokenRegex, (_match, index: string) => {
     return tokens[Number.parseInt(index, 10)] ?? ""
   })
 

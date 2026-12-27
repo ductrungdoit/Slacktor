@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
 import { App } from "@/App"
+import { PROVIDER_DRAFT_KEY, toProviderDraftValues } from "@/lib/provider-draft"
 
 import { QUICK_UI_KEY } from "../../src/shared/quick-history"
 import { makeProviderSettings } from "../common/fixtures"
@@ -186,5 +187,29 @@ describe("popup/App", () => {
     await user.click(await screen.findByRole("button", { name: "Delete history entry" }))
     await user.click(screen.getByRole("button", { name: "Delete" }))
     expect(await screen.findByText("No translations yet.")).toBeInTheDocument()
+  })
+
+  it("auto-opens the Settings tab when an unsaved provider draft exists in session storage", async () => {
+    const savedSettings = makeProviderSettings()
+    getChromeMock().storage.local.__seed({
+      "provider-settings": savedSettings,
+    })
+    getChromeMock().storage.session.__seed({
+      [PROVIDER_DRAFT_KEY]: {
+        ...toProviderDraftValues(savedSettings),
+        model: "session-draft-model",
+      },
+    })
+    setupRuntimeResponder()
+
+    render(<App />)
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    )
+    await waitFor(() => expect(screen.getByLabelText("Model")).toHaveValue("session-draft-model"))
   })
 })

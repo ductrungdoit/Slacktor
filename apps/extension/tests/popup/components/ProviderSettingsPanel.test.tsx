@@ -92,6 +92,46 @@ describe("popup/components/ProviderSettingsPanel", () => {
         customPrompt: "a".repeat(2001),
       }).success,
     ).toBe(false)
+
+    expect(
+      providerSettingsSchema.safeParse({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        apiKey: "sk-123\r\nInjected: 1",
+        targetLanguage: "Vietnamese",
+        customPrompt: "",
+      }).success,
+    ).toBe(false)
+
+    expect(
+      providerSettingsSchema.safeParse({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4o\u0000mini",
+        apiKey: "sk-123",
+        targetLanguage: "Vietnamese",
+        customPrompt: "",
+      }).success,
+    ).toBe(false)
+
+    expect(
+      providerSettingsSchema.safeParse({
+        baseUrl: "https://api.openai.com/v1",
+        model: "m".repeat(257),
+        apiKey: "sk-123",
+        targetLanguage: "Vietnamese",
+        customPrompt: "",
+      }).success,
+    ).toBe(false)
+
+    expect(
+      providerSettingsSchema.safeParse({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        apiKey: "k".repeat(513),
+        targetLanguage: "Vietnamese",
+        customPrompt: "",
+      }).success,
+    ).toBe(false)
   })
 
   it("toggles API key visibility, validates on submit, and calls save and testProvider", async () => {

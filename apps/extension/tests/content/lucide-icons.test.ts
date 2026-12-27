@@ -20,5 +20,12 @@ describe("content/lucide-icons", () => {
     const spinner = lucideIcon("LoaderCircle", { accessibleLabel: "Translating" })
     expect(spinner).toContain('aria-label="Translating" role="status"')
     expect(spinner).not.toContain('aria-hidden="true"')
+
+    const escaped = lucideIcon("Copy", {
+      accessibleLabel: 'Load "fast" & <safe>',
+      className: 'a"b',
+    })
+    expect(escaped).toContain('aria-label="Load &quot;fast&quot; &amp; &lt;safe&gt;"')
+    expect(escaped).toContain('class="a&quot;b"')
   })
 })

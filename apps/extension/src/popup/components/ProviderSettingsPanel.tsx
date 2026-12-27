@@ -28,7 +28,11 @@ import type { useProviderSettings } from "@/hooks/useProviderSettings"
 import { toast } from "@/hooks/useToast"
 
 import { LANGUAGE_OPTIONS } from "../../shared/languages"
-import { type ProviderSettings, validateProviderBaseUrl } from "../../shared/settings"
+import {
+  hasControlCharacters,
+  type ProviderSettings,
+  validateProviderBaseUrl,
+} from "../../shared/settings"
 
 export const providerSettingsSchema = z.object({
   baseUrl: z
@@ -41,8 +45,18 @@ export const providerSettingsSchema = z.object({
         ctx.addIssue({ code: "custom", message: validation.error })
       }
     }),
-  model: z.string().trim().min(1, "Model name is required."),
-  apiKey: z.string().trim().min(1, "API key is required."),
+  model: z
+    .string()
+    .trim()
+    .min(1, "Model name is required.")
+    .max(256, "Model name cannot exceed 256 characters.")
+    .refine((v) => !hasControlCharacters(v), "Model name contains invalid control characters."),
+  apiKey: z
+    .string()
+    .trim()
+    .min(1, "API key is required.")
+    .max(512, "API key cannot exceed 512 characters.")
+    .refine((v) => !hasControlCharacters(v), "API key contains invalid control characters."),
   targetLanguage: z.string().trim().min(1, "Target language is required."),
   customPrompt: z.string().trim().max(2000, "Max 2 000 characters."),
 })
@@ -64,9 +78,10 @@ const CARD_TITLE_CLASS = "text-muted-foreground text-[13px] font-semibold tracki
 type ProviderSettingsPanelProps = {
   form: UseFormReturn<ProviderFormValues>
   provider: ReturnType<typeof useProviderSettings>
+  onSaved?: (settings: ProviderSettings) => void
 }
 
-export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelProps) {
+export function ProviderSettingsPanel({ form, provider, onSaved }: ProviderSettingsPanelProps) {
   const [apiKeyVisible, setApiKeyVisible] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -81,6 +96,7 @@ export function ProviderSettingsPanel({ form, provider }: ProviderSettingsPanelP
     setSaving(true)
     try {
       const savedSettings = await save(values)
+      onSaved?.(savedSettings)
       form.reset(toProviderFormValues(savedSettings))
       toast.success("Provider settings saved.")
     } catch (error) {

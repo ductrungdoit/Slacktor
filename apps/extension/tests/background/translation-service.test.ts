@@ -1736,4 +1736,32 @@ describe("background/translation-service", () => {
       ),
     ).resolves.toBe(SAME_LANGUAGE_SENTINEL)
   })
+
+  it("handles malformed markdown links and repeated brackets in linear time without ReDoS", async () => {
+    const { maskClickableElements, sanitizeContextText } =
+      await import("../../src/background/translation-service")
+
+    const unclosedLink = `[doc](https://${"a".repeat(200)} `
+    const repeatedBrackets = "[a".repeat(500)
+    const malformedEmail = `${"a".repeat(20_000)}@${"a.".repeat(5_000)}!`
+    const start = performance.now()
+    const maskMap = new Map<string, string>()
+    maskClickableElements(unclosedLink, maskMap)
+    maskClickableElements(repeatedBrackets, maskMap)
+    maskClickableElements(malformedEmail, maskMap)
+    sanitizeContextText(repeatedBrackets)
+    const elapsedMs = performance.now() - start
+    expect(elapsedMs).toBeLessThan(100)
+
+    // Still masks valid links with nested brackets and balanced parentheses
+    const validMap = new Map<string, string>()
+    const masked = maskClickableElements(
+      "See [[PR #12] Fix](https://en.wikipedia.org/wiki/Foo_(bar))",
+      validMap,
+    )
+    expect(masked).toBe("See __SLKT_LINK_0__")
+    expect(validMap.get("__SLKT_LINK_0__")).toBe(
+      "[[PR #12] Fix](https://en.wikipedia.org/wiki/Foo_(bar))",
+    )
+  })
 })

@@ -1,6 +1,8 @@
 import { PROVIDER_TEST_LANGUAGE } from "../shared/languages"
 import {
   getProviderSettings,
+  hasConfiguredProvider,
+  hasControlCharacters,
   type ProviderSettings,
   validateProviderBaseUrl,
 } from "../shared/settings"
@@ -47,7 +49,7 @@ export async function quickTranslate(
   options: QuickTranslateOptions = {},
 ): Promise<QuickTranslateResult> {
   const settings = await getProviderSettings()
-  if (!settings.baseUrl || !settings.apiKey || !settings.model) {
+  if (!hasConfiguredProvider(settings)) {
     throw new LocalGuardError("Configure the AI provider first.", "unconfigured")
   }
   const source = text.trim()
@@ -79,7 +81,7 @@ export async function quickTranslate(
 }
 
 export async function testProvider(settings: ProviderSettings): Promise<void> {
-  if (!settings.baseUrl || !settings.apiKey || !settings.model) {
+  if (!hasConfiguredProvider(settings)) {
     throw new LocalGuardError("Configure endpoint, model, and API key first.", "unconfigured")
   }
   await translate("Reply with exactly OK.", PROVIDER_TEST_LANGUAGE, settings, {
@@ -147,6 +149,11 @@ async function translate(
     throw new LocalGuardError(baseUrlValidation.error)
   }
   const endpoint = baseUrlValidation.endpoint
+  const model = settings.model.trim()
+  const apiKey = settings.apiKey.trim()
+  if (hasControlCharacters(model)) {
+    throw new LocalGuardError("Model name contains invalid control characters.")
+  }
   const userPrompt = buildUserPrompt(text, targetLanguage, options.context)
   const estimatedTokens = Math.ceil(
     (textEncoder.encode(QUICK_TRANSLATION_SYSTEM_PROMPT).byteLength +
@@ -157,7 +164,7 @@ async function translate(
     throw new LocalGuardError("Message and context exceed the 25k input-token safety limit.")
   }
   const payload = {
-    model: settings.model,
+    model,
     messages: [
       {
         role: "system",
@@ -172,13 +179,13 @@ async function translate(
   }
   let response: Response
   try {
-    response = await providerRequest(endpoint, settings.apiKey, payload, {
+    response = await providerRequest(endpoint, apiKey, payload, {
       signal: options.signal,
     })
   } catch (error) {
     const rawMessage =
       error instanceof Error ? error.message : "Quick translation network request failed"
-    const safeMessage = redactSecrets(rawMessage, settings.apiKey)
+    const safeMessage = redactSecrets(rawMessage, apiKey)
     if (!options.signal?.aborted && !isAbortError(error)) {
       await writeLog(
         {
@@ -187,14 +194,14 @@ async function translate(
           message: safeMessage,
           details: {
             endpoint: safeEndpoint(endpoint),
-            model: settings.model,
+            model,
             targetLanguage,
             hasContext: options.hasContext,
             errorName:
               error instanceof Error || error instanceof DOMException ? error.name : "UnknownError",
           },
         },
-        { apiKey: settings.apiKey },
+        { apiKey },
       )
     }
     if (
@@ -216,13 +223,13 @@ async function translate(
         message: `AI request failed (${response.status})`,
         details: {
           endpoint: safeEndpoint(endpoint),
-          model: settings.model,
+          model,
           targetLanguage,
           status: response.status,
           hasContext: options.hasContext,
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
     throw new Error(`AI request failed (${response.status})`)
   }
@@ -245,7 +252,7 @@ async function translate(
           message: "Failed to parse provider response JSON",
           details: {
             endpoint: safeEndpoint(endpoint),
-            model: settings.model,
+            model,
             targetLanguage,
             status: response.status,
             stage: "response-json",
@@ -253,12 +260,12 @@ async function translate(
             errorName,
           },
         },
-        { apiKey: settings.apiKey },
+        { apiKey },
       )
     }
     if (error instanceof SyntaxError) {
       throw new Error(
-        `${settings.model} returned an invalid or truncated API response. Check the provider endpoint or retry.`,
+        `${model} returned an invalid or truncated API response. Check the provider endpoint or retry.`,
         { cause: error },
       )
     }
@@ -274,7 +281,7 @@ async function translate(
         message: "AI provider truncated translation output",
         details: {
           endpoint: safeEndpoint(endpoint),
-          model: settings.model,
+          model,
           targetLanguage,
           status: response.status,
           stage: "finish-reason",
@@ -282,10 +289,10 @@ async function translate(
           hasContext: options.hasContext,
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
     throw new Error(
-      `Translation was cut off by ${settings.model} (output token limit reached). Try a model with a larger output limit.`,
+      `Translation was cut off by ${model} (output token limit reached). Try a model with a larger output limit.`,
     )
   }
   const rawTranslation = choice?.message?.content
@@ -298,14 +305,14 @@ async function translate(
         message: "AI provider returned no translation",
         details: {
           endpoint: safeEndpoint(endpoint),
-          model: settings.model,
+          model,
           targetLanguage,
           status: response.status,
           stage: "empty-content",
           hasContext: options.hasContext,
         },
       },
-      { apiKey: settings.apiKey },
+      { apiKey },
     )
     throw new Error(`AI provider returned no ${targetLanguage} translation.`)
   }
@@ -316,13 +323,13 @@ async function translate(
       message: "Quick translation step completed",
       details: {
         endpoint: safeEndpoint(endpoint),
-        model: settings.model,
+        model,
         targetLanguage,
         status: response.status,
         hasContext: options.hasContext,
       },
     },
-    { apiKey: settings.apiKey },
+    { apiKey },
   )
   return translation
 }

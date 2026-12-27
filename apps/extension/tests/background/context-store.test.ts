@@ -764,4 +764,60 @@ describe("background/context-store", () => {
     )
     expect(noConvPlan.recentMessages).toEqual([])
   })
+
+  it("aborts in-flight summary refreshes via AbortSignal on abortAllSummaryRefreshes and clearContextStore", async () => {
+    const {
+      abortAllSummaryRefreshes,
+      buildThreadContextPlan,
+      getThreadSummary,
+      saveContextMessage,
+    } = await import("../../src/background/context-store")
+    const { getLogs } = await import("../../src/background/log-store")
+
+    for (let i = 0; i <= 10; i += 1) {
+      const ts = `17000900${String(i).padStart(2, "0")}.000100`
+      await saveContextMessage(
+        makeMessage({
+          conversationId: "C_ABORT_SUM",
+          messageId: ts,
+          timestamp: ts,
+          threadRootTs: "1700090000.000100",
+          messageKind: i === 0 ? "channel" : "thread-reply",
+          sourceText: `Msg ${i}`,
+        }),
+      )
+    }
+
+    let observedSignal: AbortSignal | undefined
+    const summarizeWithSignal = vi.fn(
+      (_messages: unknown, opts?: { signal?: AbortSignal }) =>
+        new Promise<string>((_resolve, reject) => {
+          observedSignal = opts?.signal
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal?.reason))
+        }),
+    )
+
+    await buildThreadContextPlan(
+      makeMessage({
+        conversationId: "C_ABORT_SUM",
+        messageId: "1700090099.000100",
+        timestamp: "1700090099.000100",
+        threadRootTs: "1700090000.000100",
+        messageKind: "thread-reply",
+        sourceText: "Target",
+      }),
+      summarizeWithSignal,
+      "Vietnamese",
+    )
+
+    expect(observedSignal).toBeDefined()
+    expect(observedSignal?.aborted).toBe(false)
+    abortAllSummaryRefreshes("Slacktor is disabled.")
+    expect(observedSignal?.aborted).toBe(true)
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await expect(getThreadSummary("T1:C_ABORT_SUM:1700090000.000100")).resolves.toBeUndefined()
+    const logs = await getLogs()
+    expect(logs.some((entry) => entry.details?.stage === "summary-refresh")).toBe(false)
+  })
 })
